@@ -677,7 +677,8 @@ class TestEveryAccountByDefault:
     def test_default_scope_accepts_any_accounts_batch(self, db, monkeypatch):
         monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", raising=False)
         out = radar.ingest_batch(OTHER, _batch([_posting("JR9")]))
-        assert out["mode"] == "on" and out["postings"]["created"] == 1
+        # Accepted, but one account's word alone adds nothing (browser_radar_trust).
+        assert out["mode"] == "on" and out["postings"]["pending"] == 1
 
     def test_listed_scope_restores_the_gate(self, db, monkeypatch):
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", "listed")

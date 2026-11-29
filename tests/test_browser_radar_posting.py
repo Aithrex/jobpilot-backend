@@ -91,6 +91,8 @@ def db(monkeypatch):
     for name in ("BROWSER_RADAR_INGEST", "BROWSER_RADAR_ENABLED", "BROWSER_RADAR_CONTRIBUTORS",
                  "BROWSER_RADAR_CONTRIBUTORS_SCOPE"):
         monkeypatch.delenv(name, raising=False)
+    # These tests cover the write path; the second report is tested apart.
+    monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS", f"{A},{B},{C}")
     yield d
     for c in COLLECTIONS:
         d[c].delete_many({})
@@ -728,6 +730,7 @@ class TestRefusals:
     def test_the_gates_come_in_order(self, db, monkeypatch):
         """off, then contributor, then shape, then the limit."""
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", "listed")
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
         monkeypatch.setattr(posting, "POSTINGS_PER_HOUR", 0)
         monkeypatch.setattr(posting, "LOOKUPS_PER_HOUR", 0)
         bad = {"url": "ftp://x"}
@@ -996,6 +999,7 @@ class TestRoutes:
         list(both(400, "invalid_request", lookup=["nope"], posting=["nope"]))
         list(both(400, "invalid_request", data="not json"))
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", "listed")
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
         list(both(403, "not_contributor"))
         monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE")
         monkeypatch.setattr(posting, "LOOKUPS_PER_HOUR", 0)
