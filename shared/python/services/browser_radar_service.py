@@ -85,6 +85,8 @@ MODES = (MODE_OFF, MODE_DRY_RUN, MODE_ON)
 BATCHES = "browser_radar_batches"
 USAGE = "browser_radar_usage"
 UNKNOWN_BOARDS = "browser_radar_unknown_boards"
+#: What accounts that are not trusted have reported (`browser_radar_trust`).
+REPORTS = "browser_radar_reports"
 # `radar-2` (browser_radar_fleet.py). Named here so the index list is whole.
 LEASES = "browser_radar_board_leases"
 COVERAGE = "browser_radar_coverage_snapshots"
@@ -222,6 +224,13 @@ def is_contributor(email: Any) -> bool:
         return False
     if contributor_scope() == "all":
         return True
+    return is_listed(email)
+
+
+def is_listed(email: Any) -> bool:
+    """An admin or a listed email, whatever the scope is."""
+    if not isinstance(email, str) or not email.strip():
+        return False
     key = email.strip().lower()
     if key in _ADMIN_EMAILS or key in _contributor_list():
         return True
@@ -254,6 +263,7 @@ INDEX_SPECS = (
     (FLEET, [("expire_at", 1)], _TTL),
     # `radar-3`: staged postings live 30 days past their last sighting. The
     # admin counts read `state`, and the top hosts read `host`.
+    (REPORTS, [("expire_at", 1)], _TTL),
     (STAGED, [("expire_at", 1)], _TTL),
     (STAGED, [("state", 1)], {"name": "radar_staged_state"}),
     (STAGED, [("host", 1)], {"name": "radar_staged_host"}),
@@ -806,7 +816,8 @@ def _empty_counts() -> Dict[str, Any]:
     return {
         "boards": {"accepted": 0, "unknown": 0},
         "postings": {"accepted": 0, "rejected": 0, "created": 0, "updated": 0,
-                     "touched": 0, "reopened": 0, "aged_out": 0, "held": 0},
+                     "touched": 0, "reopened": 0, "aged_out": 0, "held": 0,
+                     "pending": 0},
         "would": {"created": 0, "updated": 0, "touched": 0},
     }
 
@@ -1016,14 +1027,14 @@ def _process(db, email: str, batch: Dict[str, Any], *, mode: str,
         entries.append({"member": member, "row": row, "body": body, "full": bool(body)})
     if entries:
         _write_rows(db, w.SOURCE_WORKDAY, entries, mode=mode, now=now, counts=counts,
-                    written=written, fresh_cutoff=fresh_cutoff)
+                    written=written, fresh_cutoff=fresh_cutoff, email=email)
     return {"batch_id": batch["batch_id"], "mode": mode, **counts}
 
 
 def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
                 now: datetime, counts: Dict[str, Any],
                 written: List[Dict[str, str]], fresh_cutoff: datetime,
-                admit_age: bool = True) -> Dict[str, str]:
+                email: str, admit_age: bool = True) -> Dict[str, str]:
     """The ONE guarded write for everything a browser reports.
 
     A Radar batch and a single posting (`radar-3`) both end here, so both get
@@ -1036,7 +1047,7 @@ def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
     browser brought, and `full` says whether it is a whole description or
     only a teaser.
 
-    Returns what was decided per `source_job_id`: `created`, `updated`,
+    Returns what was decided per `source_job_id`: `pending`, `created`, `updated`,
     `reopened`, `touched`, `held`, `aged_out` or `rejected`. In a dry run the
     decision is returned and nothing is written."""
     from services import job_inventory_service as inv
@@ -1055,6 +1066,20 @@ def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
         kept_ids = set(order)
     guards = _guard_fields(db, src, [i for i in order if i in existing_by_id])
 
+    # What an account that is not trusted may change here, if a second one
+    # has reported the same (`browser_radar_trust`). None = trusted.
+    from services import browser_radar_trust as trust
+    agreed: Optional[set] = None
+    if not trust.trusted(email):
+        keys: List[str] = []
+        for sjid in order:
+            held = existing_by_id.get(sjid)
+            if sjid in kept_ids and not (
+                    held and held.get("status") == "active"
+                    and held.get("body_state") == w.BODY_FULL):
+                keys.extend(trust.keys_for(src, by_id[sjid]))
+        agreed = trust.confirmed(db, email, keys, now=now) if mode == MODE_ON else set()
+
     touch_ids: List[str] = []
     reread: List[Tuple[Dict[str, Any], str]] = []
     writes: List[Tuple[Dict[str, Any], str]] = []
@@ -1072,7 +1097,20 @@ def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
             decision = "held"
         else:
             decision = _decide(existing, row, bool(entry["body"] and entry["full"]), guard)
-        if decision == "held":
+        if agreed is not None and decision in ("created", "reopened", "updated"):
+            listing_key, body_key = trust.keys_for(src, entry)
+            if body_key and body_key not in agreed:
+                # One account's word for a description is not a description.
+                entry = by_id[sjid] = dict(entry, body="", full=False)
+                if decision == "updated":
+                    decision = "touched"
+            if decision in ("created", "reopened") and listing_key not in agreed:
+                decision = "pending"
+        if decision == "pending":
+            counts["postings"]["accepted"] -= 1
+            counts["postings"]["pending"] += 1
+            decided[sjid] = "pending"
+        elif decision == "held":
             counts["postings"]["accepted"] -= 1
             counts["postings"]["held"] += 1
             decided[sjid] = "held"
@@ -1175,7 +1213,7 @@ def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
 # What was received (the extension's own line, and Admin)
 # ---------------------------------------------------------------------------
 
-_SUM_FIELDS = ("created", "updated", "touched", "reopened", "held", "aged_out", "rejected")
+_SUM_FIELDS = ("created", "updated", "touched", "reopened", "held", "pending", "aged_out", "rejected")
 
 
 def _iso(value: Any) -> Optional[str]:
@@ -1273,6 +1311,8 @@ def uploads_summary(days: int = 7, *, now: Optional[datetime] = None) -> Dict[st
         logger.warning("radar: uploads summary failed (%s)", type(exc).__name__)
         out["available"] = False
         return out
+    from services import browser_radar_trust as trust
+    out["pending_reports"] = trust.pending_count()
     out.update({"available": True, "rows": rows, "unknown_boards": unknown,
                 "accounts": len({r["email"] for r in rows})})
     return out

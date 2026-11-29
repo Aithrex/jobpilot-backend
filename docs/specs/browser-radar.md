@@ -913,3 +913,21 @@ No new environment variable. The existing switches apply:
    posting are the ones it made.
 5. **Dropping `browser_radar_staged_postings`** removes the staged postings
    and nothing else.
+
+## Second report (2026-11-28)
+
+Every signed-in account may send. Only trusted accounts (admins and
+`BROWSER_RADAR_CONTRIBUTORS`, whatever the scope) change the list on their own
+word. For every other account, code in `browser_radar_trust.py`:
+
+- A new posting, or a closed posting coming back, waits until a second account
+  reports the same id, title, link and places. Until then it is counted as
+  `pending` (a single posting answers `ignored` / `pending`).
+- A description is used only when a second account sent the same text. A
+  confirmed posting without one is written as a teaser.
+- A posting held open is still refreshed by one account.
+- An account younger than 3 days does not count as a reporter.
+- `browser_radar_reports` keeps a digest and at most two pseudonyms, 14 days.
+- A failed read or write confirms nothing.
+
+Admin shows `pending` per account and day, and `pending_reports` in total.

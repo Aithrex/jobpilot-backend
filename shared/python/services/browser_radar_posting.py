@@ -767,7 +767,7 @@ def _answer(result: str, job_id: Optional[str] = None, reason: str = "") -> Dict
 
 _DECIDED = {"created": ("created", ""), "updated": ("updated", ""),
             "reopened": ("updated", "reopened"), "touched": ("touched", ""),
-            "held": ("ignored", "closed"), "aged_out": ("ignored", "aged_out"),
+            "held": ("ignored", "closed"), "pending": ("ignored", "pending"), "aged_out": ("ignored", "aged_out"),
             "rejected": ("ignored", "rejected")}
 
 
@@ -795,7 +795,7 @@ def ingest_posting(email: str, body: Any, *, now: Optional[datetime] = None) -> 
 
     if member is not None and resolved["raw_id"]:
         counts["boards"]["accepted"] = 1
-        answer = _known_board(db, resolved, posting, text, mode=mode, now=now,
+        answer = _known_board(db, email, resolved, posting, text, mode=mode, now=now,
                               counts=counts, written=written)
     else:
         if resolved["raw_id"]:
@@ -827,7 +827,7 @@ def ingest_posting(email: str, body: Any, *, now: Optional[datetime] = None) -> 
     return answer
 
 
-def _known_board(db, resolved: Dict[str, Any], posting: Dict[str, Any], text: str, *,
+def _known_board(db, email: str, resolved: Dict[str, Any], posting: Dict[str, Any], text: str, *,
                  mode: str, now: datetime, counts: Dict[str, Any],
                  written: List[Dict[str, str]]) -> Dict[str, Any]:
     from services import job_inventory_service as inv
@@ -858,7 +858,7 @@ def _known_board(db, resolved: Dict[str, Any], posting: Dict[str, Any], text: st
         admit_age = True
     decided = radar._write_rows(db, src, [entry], mode=mode, now=now, counts=counts,
                                 written=written, fresh_cutoff=fresh_cutoff,
-                                admit_age=admit_age)
+                                email=email, admit_age=admit_age)
     result, reason = _DECIDED.get(decided.get(sjid, "rejected"), ("ignored", "rejected"))
     job_id = _job_id(doc, src, sjid) if (doc is not None or result != "ignored") else None
     return _answer(result, job_id, reason)

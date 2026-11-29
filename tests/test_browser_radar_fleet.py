@@ -75,6 +75,8 @@ def db(monkeypatch, registry):
                  "BROWSER_RADAR_CONTRIBUTORS_SCOPE", "BROWSER_RADAR_CLAIMS_PER_DAY",
                  "BROWSER_RADAR_TARGET_HOURS", "BROWSER_RADAR_BRAKE_ACCOUNTS"):
         monkeypatch.delenv(name, raising=False)
+    # These tests cover the write path; the second report is tested apart.
+    monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS", f"{A},{B},{C},{D}")
     yield d
     for c in COLLECTIONS:
         d[c].delete_many({})
@@ -407,6 +409,7 @@ class TestClaims:
     def test_non_contributors_get_no_tasks(self, db, monkeypatch):
         _sync()
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", "listed")
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS", A)
         out = _claim(B)
         assert out["tasks"] == [] and out["reason"] == "not_contributor"
@@ -446,6 +449,7 @@ class TestPlan:
         assert radar.build_plan(A)["claims"] is False
         monkeypatch.delenv("BROWSER_RADAR_INGEST")
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", "listed")
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
         assert radar.build_plan(A)["claims"] is False
         assert fleet.claims_live(A) is False
 
@@ -1074,6 +1078,7 @@ class TestRoutes:
 
         # No tasks is an answer, not a refusal: 200 with the reason.
         monkeypatch.setenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE", "listed")
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
         r = _call(app, A, CLAIMS, json={})
         assert r.status_code == 200 and r.get_json()["reason"] == "not_contributor"
         monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS_SCOPE")
@@ -1153,7 +1158,8 @@ class TestWiring:
         declared = [s for s in mi.INDEX_SPECS if s[0].startswith("browser_radar_")]
         assert shape(declared) == shape(radar.INDEX_SPECS)
         assert {s[0] for s in declared} == {radar.BATCHES, radar.USAGE, radar.LEASES,
-                                            radar.COVERAGE, radar.FLEET, radar.STAGED}
+                                            radar.COVERAGE, radar.FLEET, radar.STAGED,
+                                            radar.REPORTS}
 
     def test_the_worker_schedules_radar_coverage(self, monkeypatch):
         import importlib.util
