@@ -32,6 +32,33 @@ BOARDS = {
         'tenant': 'stantec', 'site': 'usa', 'company': 'Stantec',
         'country': 'United States', 'path': '/locations/usa/jobs/',
     },
+    # Workday employers whose own `.jobs` site is a DirectEmployers microsite
+    # (2026-12-11). Each host was reached from the employer's verified domain
+    # (scripts/discover_workday_own_sites.py) and `company` is the name the
+    # API itself returned for that X-Origin, so a mismatch stops the read.
+    # `tenant` is the employer's WORKDAY tenant: reqid is the requisition.
+    # careers.cswg.com was offered for SpartanNash and returns C&S Wholesale
+    # Grocers, so it is deliberately absent.
+    'jobs.ryder.com': {
+        'tenant': 'ryder', 'site': 'usa', 'company': 'Ryder System',
+        'country': 'United States', 'path': '/',
+    },
+    'burlingtonstores.jobs': {
+        'tenant': 'burlington', 'site': 'usa', 'company': 'Burlington',
+        'country': 'United States', 'path': '/',
+    },
+    'careers.flowserve.com': {
+        'tenant': 'flowserve', 'site': 'usa', 'company': 'Flowserve Corporation',
+        'country': 'United States', 'path': '/',
+    },
+    'careers.brown-forman.com': {
+        'tenant': 'bf', 'site': 'usa', 'company': 'Brown-Forman',
+        'country': 'United States', 'path': '/',
+    },
+    'veterans.oneok.com': {
+        'tenant': 'oneok', 'site': 'usa', 'company': 'ONEOK, Inc',
+        'country': 'United States', 'path': '/',
+    },
 }
 _GUID = re.compile(r'[A-Fa-f0-9]{32}')
 _SLUG = re.compile(r'[a-z0-9]+(?:[-_][a-z0-9]+)*')

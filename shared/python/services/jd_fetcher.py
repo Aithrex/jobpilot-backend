@@ -561,6 +561,21 @@ def _fetch_apify_fallback(url: str) -> str:
     return text[:_MAX_JD_CHARS] if text else ""
 
 
+def _job_page_text(html: str, url: str) -> str:
+    """The job's own description from a careers page, read the way the crawl
+    reads one (`ats_providers.job_sitemap`), or "" when no reader is sure."""
+    try:
+        from services.ats_providers.job_sitemap import _hollow, labelled_job, phenom_job
+        from services.ats_providers.own_site import ld_postings
+    except Exception:  # pragma: no cover - the readers are part of the layer
+        return ""
+    for ld in ld_postings(html):
+        if not _hollow(ld):
+            return _html_to_text(str(ld.get("description") or ""))
+    found = phenom_job(html) or labelled_job(html, url)
+    return str(found.get("description") or "") if found else ""
+
+
 def _fetch_generic_html(url: str) -> str:
     # Ordinary content negotiation, and nothing that imitates a browser: the
     # Sec-Fetch-* set and a Chrome User-Agent were removed 2026-11-20. We say
@@ -585,6 +600,12 @@ def _fetch_generic_html(url: str) -> str:
         # Strip <script>/<style>/<svg> blocks before the generic HTML→text
         # pass so their contents don't leak into the JD as garbage.
         raw = re.sub(r"<(script|style|svg)\b[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+        # The crawler's page readers first: every JobPosting on the page
+        # (skipping a hollow one), the job Phenom embeds, then a labelled job
+        # page. Each returns only the posting's own text, never the menus.
+        text = _job_page_text(r.text[:1_500_000], url)
+        if text:
+            return text[:_MAX_JD_CHARS]
         # Some Workday pages embed the JD inside a JSON-LD <script type="application/ld+json">
         # block we just removed. Try one focused extraction before falling
         # back to the body strip.

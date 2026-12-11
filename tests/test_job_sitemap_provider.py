@@ -257,3 +257,35 @@ def test_bare_requisition_keeps_hyphenated_ids():
     assert js._bare_requisition("2133955-12") == "2133955"
     assert js._bare_requisition("R-118759") == "R-118759"
     assert js._bare_requisition("2026-60369") == "2026-60369"
+
+
+def test_hollow_jsonld_gives_way_to_the_pages_other_readers():
+    hollow = {"@context": "https://schema.org", "@type": "JobPosting", "title": "Product Advisor III",
+              "description": "None", "datePosted": "2026-12-09"}
+    page = _phenom_page().replace(
+        "<head>", '<head><script type="application/ld+json">%s</script>' % json.dumps(hollow))
+    url = job_url(0)
+    ep, ctx, _, _ = setup(n_jobs=1, pages={url: (200, page)})
+    rows = list(registry.get("job_sitemap").list_jobs(ep, ctx))
+    assert rows and "Advise clients" in rows[0].description
+
+
+def test_a_not_a_job_verdict_from_an_older_reader_is_read_again():
+    cache = js._DictCache("reader-version")
+    url = job_url(0)
+    cache.put(url, {"kind": "no_jobposting", "checked_at": js._now().isoformat(), "reader": 1})
+    ep, ctx, asked, _ = setup(n_jobs=1, pages={url: (200, _phenom_page())}, cache=cache)
+    rows = list(registry.get("job_sitemap").list_jobs(ep, ctx))
+    assert url in asked and [r.source_job_id for r in rows] == ["R241089"]
+    assert cache.load()[url]["reader"] == js.READER_VERSION
+
+
+def test_the_jobs_microsites_are_nlx_boards_seeded_with_their_workday_tenant():
+    from services import job_ingest_worker as w
+    from services.ats_providers import directemployers_nlx as nlx
+    seeds = {r["host"]: r for r in w._SEED_ENDPOINTS if r["vendor"] == "directemployers_nlx"}
+    for host in ("jobs.ryder.com", "burlingtonstores.jobs", "careers.flowserve.com",
+                 "careers.brown-forman.com", "veterans.oneok.com"):
+        assert host in nlx.BOARDS and host in seeds
+        assert seeds[host]["tenant"] == nlx.BOARDS[host]["tenant"]
+    assert "careers.cswg.com" not in nlx.BOARDS       # C&S Wholesale, not SpartanNash
