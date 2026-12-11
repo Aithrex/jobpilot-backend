@@ -76,7 +76,17 @@ Environment=MONGO_MAX_POOL_SIZE=60
 # adequately sized and no resize was needed.
 # To roll a source BACK: drop it from INGEST_SOURCES, restart, then re-enable
 # that rule (that order, so the crawl is never owned by neither side).
-Environment=INGEST_SOURCES=icims,oracle,career-pages,workday
+# WORKDAY IS OFF since 2026-12-10, deliberately, NOT lost. Workday's career
+# sites have answered our crawler with a bot challenge since 2026-11-14 and we
+# do not get past that wall, so every quarter-hour run was refused requests.
+# The same employers' own careers sites are read instead (`job_sitemap`,
+# career-pages source, services/workday_own_site_catalog.py).
+# All Workday code, catalogs, shards and stored postings are untouched.
+# TO TURN IT BACK ON: append `,workday` to the line below (the original value
+# was icims,oracle,career-pages,workday), merge, and the deploy restarts the unit.
+# Do not set INGEST_SOURCES in /etc/jobpilot/ingest-runner.env: that file wins
+# over this line and is not in git, which is how a switch gets lost.
+Environment=INGEST_SOURCES=icims,oracle,career-pages
 # NEVER leave this empty. systemd word-splits ${VAR}, and an EMPTY variable
 # expands to an empty argv entry, which argparse rejects with
 # "unrecognized arguments:" — the unit then crash-loops under Restart=always
