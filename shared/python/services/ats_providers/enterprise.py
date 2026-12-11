@@ -99,6 +99,9 @@ class PhenomProvider(AtsProvider):
     #: readable requirements. The job page (`/<region>/<lang>/job/<jobId>/...`)
     #: embeds a schema.org JobPosting with the full body (TJX: 5,457 chars).
     has_detail = True
+    #: 2 since 2026-12-11: job pages that carry the job only in Phenom's own
+    #: embedded data are read too, so misses recorded before are asked again.
+    detail_revision = 2
     date_confidence = DATE_EXACT
     slug_probe = False
     #: 200 rows a page, not 20. The termless search is in relevance order (no
@@ -327,10 +330,10 @@ class PhenomProvider(AtsProvider):
         url = job.detail_url
         if not url or not url.lower().startswith("https://"):
             return None
-        posting = None
+        text, posted = "", ""
         # Phenom sites disagree on the job-page path: TJX and CVS serve
-        # `/<region>/<lang>/job/<id>/<slug>`, DaVita only `/job/<id>`
-        # (2026-11-17: the first form is a 404 there). A 404 on the first form
+        # `/<region>/<lang>/job/<id>/<slug>`, DaVita and Trinity Health only
+        # `/job/<id>` (the first form is a 404 there). A 404 on the first form
         # is therefore not "this job is gone"; the short form is asked next.
         for candidate in _phenom_page_candidates(url):
             status, body = ctx.get_text(candidate, params={},
@@ -339,13 +342,11 @@ class PhenomProvider(AtsProvider):
             if self.policy.is_challenge(status, body or ""):
                 raise ChallengeError(self.vendor, status)
             if status == 200 and body:
-                posting = job_posting_ld(body)
-                if posting:
+                text, posted = phenom_page_body(body)
+                if text:
                     break
-        text = html_to_text(str((posting or {}).get("description") or ""))[:15000]
         if not text:
             return None
-        posted = to_iso((posting or {}).get("datePosted") or "")
         return RawJob(source_job_id=job.source_job_id, title=job.title,
                       apply_url=job.apply_url, description=text,
                       posted_at=posted or job.posted_at,
@@ -390,12 +391,36 @@ def looks_like_test_posting(title: str) -> bool:
     return bool(_TEST_POSTING.search(str(title or "")))
 
 
+def phenom_page_body(html: str) -> "tuple[str, str]":
+    """(description text, ISO posting date) from a Phenom job page.
+
+    The schema.org JobPosting first, unless it is hollow; then the job Phenom
+    renders the page from (`phApp.ddo`). Measured 2026-12-11: about 1 in 25
+    CVS Health and Lowe's job pages carry ONLY the second, so a JobPosting-only
+    reader recorded them as misses and retried them forever."""
+    from services.ats_providers.job_sitemap import _hollow, phenom_job
+    posting = job_posting_ld(html)
+    if posting and not _hollow(posting):
+        text = html_to_text(str(posting.get("description") or ""))[:15000]
+        if text:
+            return text, to_iso(posting.get("datePosted") or "")
+    embedded = phenom_job(html)
+    if embedded:
+        return embedded["description"], embedded.get("posted_at") or ""
+    if posting:
+        text = html_to_text(str(posting.get("description") or ""))[:15000]
+        return text, to_iso(posting.get("datePosted") or "")
+    return "", ""
+
+
 def job_posting_ld(html: str) -> Optional[Dict[str, Any]]:
     """The first schema.org JobPosting in a page's JSON-LD, or None."""
     for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>',
                          html or "", re.S | re.I):
         try:
-            data = json.loads(m.group(1).strip())
+            # Literal line breaks inside a description are common in the wild;
+            # strict=False accepts those string characters and runs no code.
+            data = json.loads(m.group(1).strip(), strict=False)
         except (ValueError, TypeError):
             continue
         items = data if isinstance(data, list) else (data.get("@graph") or [data]

@@ -52,3 +52,26 @@ def test_render_reports_unknown_not_zero():
                                   for k in ("active", "unknown", "thin", "short", "teaser")},
                        "pages": gap.unread_pages(db)})
     assert "1 unknown" in text and "| pnc | 1 | 2 | 1 | 1 |" in text
+
+
+def test_board_breakdown_tells_budget_from_route():
+    from datetime import datetime, timedelta, timezone
+    now = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    db = mongomock.MongoClient()["aspirely_db"]
+    db["job_postings"].insert_many([
+        {"status": "active", "ats": "phenom", "tenant": "tjx", "body_state": "teaser",
+         "description_chars": 200, "canonical_url": "https://jobs.tjx.com/a",
+         "first_seen_at": now - timedelta(days=3)},
+        {"status": "active", "ats": "phenom", "tenant": "tjx", "body_state": "teaser",
+         "description_chars": 200, "detail_misses": 2, "detail_ref": "https://jobs.tjx.com/us/en/job/1/x", "detail_next_at": now + timedelta(hours=5),
+         "first_seen_at": now - timedelta(days=1)},
+        {"status": "active", "ats": "phenom", "tenant": "tjx", "body_state": "full",
+         "description_chars": 5000},
+        {"status": "active", "ats": "ukg", "tenant": "x", "description_chars": 10},
+    ])
+    (tjx,) = gap.board_breakdown(db, "phenom", now)
+    assert (tjx["open"], tjx["owed"], tjx["never_tried"], tjx["failed"], tjx["waiting"],
+            tjx["short"]) == (3, 2, 1, 1, 1, 2)
+    assert tjx["oldest_owed"] == "2026-12-08" and tjx["sample"] == "https://jobs.tjx.com/a"
+    assert tjx["failed_ref"] == "https://jobs.tjx.com/us/en/job/1/x"
+    assert "| tjx |" in gap.render_board("phenom", [tjx])
