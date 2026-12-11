@@ -341,6 +341,13 @@ class PhenomProvider(AtsProvider):
                                         vendor=self.vendor)
             if self.policy.is_challenge(status, body or ""):
                 raise ChallengeError(self.vendor, status)
+            if status == 410:
+                # The site's own word that the job is closed (CVS Health,
+                # Lowe's). Asking the short form next would land on the home
+                # page with a 200, and that 200 hid the 410: the crawler closes
+                # a posting only when every answer said "gone", so closed jobs
+                # stayed open and were retried every day.
+                break
             if status == 200 and body:
                 text, posted = phenom_page_body(body)
                 if text:
