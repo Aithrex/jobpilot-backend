@@ -157,3 +157,29 @@ def test_mark_short_bodies_owed_refuses_a_vendor_with_no_route():
     assert mark.vendor_with_route("lever") == ""
     assert mark.vendor_with_route("UKG") == "ukg"
     assert mark.main(["--vendor", "lever"]) == 2
+
+
+def test_phenom_410_is_final_so_a_closed_job_reads_as_gone():
+    long_url = "https://jobs.cvshealth.com/us/en/job/R9/Pharmacy-Intern"
+
+    class _Gone(_Ctx):
+        def get_text(self, url, params=None, timeout=None, vendor=""):
+            self.asked.append(url)
+            # Long form: 410. Short form would redirect home with a 200.
+            return (410, "<html>gone</html>") if "/us/en/" in url else (200, "<html>home</html>")
+
+    ctx = _Gone({})
+    job = RawJob(source_job_id="R9", title="Pharmacy Intern", apply_url=long_url, detail_url=long_url)
+    got = PhenomProvider().fetch_detail(
+        Endpoint(vendor="phenom", tenant="cvshealth", host="jobs.cvshealth.com"), job, ctx)
+    assert got is None and ctx.asked == [long_url]
+
+
+def test_phenom_404_on_the_long_form_still_asks_the_short_form():
+    long_url = "https://careers.davita.com/us/en/job/R1/Social-Worker"
+    short = "https://careers.davita.com/job/R1"
+    ctx = _Ctx({short: "<html>%s</html>" % _ddo(_BODY)})
+    job = RawJob(source_job_id="R1", title="Social Worker", apply_url=long_url, detail_url=long_url)
+    got = PhenomProvider().fetch_detail(
+        Endpoint(vendor="phenom", tenant="davita", host="careers.davita.com"), job, ctx)
+    assert got.description.startswith("Lead the regional team") and ctx.asked == [long_url, short]
