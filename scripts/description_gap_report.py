@@ -39,6 +39,7 @@ def _db():
     try:
         from dotenv import load_dotenv
         load_dotenv(ROOT / ".env")
+        load_dotenv(Path.cwd() / ".env")     # run from a worktree: the checkout's .env
     except ImportError:  # pragma: no cover - dotenv is a runtime dependency
         pass
     from utils.db_connect import DBConnect
@@ -94,6 +95,65 @@ def unread_pages(db) -> List[Dict[str, Any]]:
     return out
 
 
+def board_breakdown(db, ats: str, now: datetime = None) -> List[Dict[str, Any]]:
+    """One vendor, per board (tenant): what is owed and whether it was ever tried.
+
+    `never_tried` = owed with no recorded attempt (a budget problem);
+    `failed` = owed and attempted at least once (a route problem). The sample
+    link is a short body's apply link, to look at by hand."""
+    # Stored datetimes come back naive (UTC); compare like with like.
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(tzinfo=None)
+    rows = db["job_postings"].aggregate([
+        {"$match": {"status": "active", "ats": str(ats)[:60]}},
+        {"$project": {
+            "tenant": 1, "employer_name": 1, "canonical_url": 1, "detail_ref": 1, "first_seen_at": 1,
+            "owed": {"$eq": ["$body_state", "teaser"]},
+            "tried": {"$gt": [{"$ifNull": ["$detail_misses", 0]}, 0]},
+            "waiting": {"$gt": [{"$ifNull": ["$detail_next_at", now]}, now]},
+            "chars": {"$ifNull": ["$description_chars", -1]}}},
+        {"$group": {
+            "_id": "$tenant", "employer": {"$first": "$employer_name"},
+            "open": {"$sum": 1},
+            "owed": {"$sum": {"$cond": ["$owed", 1, 0]}},
+            "never_tried": {"$sum": {"$cond": [{"$and": ["$owed", {"$eq": ["$tried", False]}]}, 1, 0]}},
+            "failed": {"$sum": {"$cond": [{"$and": ["$owed", "$tried"]}, 1, 0]}},
+            "waiting": {"$sum": {"$cond": [{"$and": ["$owed", "$waiting"]}, 1, 0]}},
+            "short": {"$sum": {"$cond": [{"$and": [{"$gte": ["$chars", 0]},
+                                                    {"$lt": ["$chars", SHORT]}]}, 1, 0]}},
+            "oldest_owed": {"$min": {"$cond": ["$owed", "$first_seen_at", None]}},
+            "sample": {"$max": {"$cond": [{"$and": [{"$gte": ["$chars", 0]},
+                                                     {"$lt": ["$chars", SHORT]}]},
+                                          "$canonical_url", None]}},
+            "failed_ref": {"$max": {"$cond": [{"$and": ["$owed", "$tried"]},
+                                              "$detail_ref", None]}},
+        }},
+    ], allowDiskUse=True)
+    out = []
+    for r in rows:
+        oldest = r.get("oldest_owed")
+        out.append({"tenant": r["_id"], "employer": r.get("employer"),
+                    **{k: int(r[k]) for k in ("open", "owed", "never_tried", "failed",
+                                              "waiting", "short")},
+                    "oldest_owed": oldest.isoformat()[:10] if hasattr(oldest, "isoformat") else None,
+                    "sample": r.get("sample"), "failed_ref": r.get("failed_ref")})
+    out.sort(key=lambda b: -(b["owed"] + b["short"]))
+    return out
+
+
+def render_board(ats: str, boards: List[Dict[str, Any]]) -> str:
+    lines = [f"# {ats}: per board", "",
+             "`never tried` = owed, no fetch attempted yet (budget). `failed` = attempted "
+             "and came back empty (route). `waiting` = retry not due yet.", "",
+             "| Board | Employer | Open | Owed | Never tried | Failed | Waiting | "
+             f"Under {SHORT} chars | Oldest owed | Sample short link | A failed page |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---|---|---|"]
+    for b in boards[:40]:
+        lines.append(f"| {b['tenant']} | {b['employer'] or ''} | {b['open']} | {b['owed']} "
+                     f"| {b['never_tried']} | {b['failed']} | {b['waiting']} | {b['short']} "
+                     f"| {b['oldest_owed'] or ''} | {b['sample'] or ''} | {b['failed_ref'] or ''} |")
+    return "\n".join(lines) + "\n"
+
+
 def render(report: Dict[str, Any]) -> str:
     lines = [f"# Description gap ({report['measured_at']})", "",
              f"Open postings with a stored body under {THIN} characters are **thin**; "
@@ -123,8 +183,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--markdown")
     ap.add_argument("--json")
+    ap.add_argument("--board", action="append", default=[],
+                    help="per-board breakdown for this ATS (repeatable), e.g. phenom")
     args = ap.parse_args()
     db = _db()
+    if args.board:
+        text = "\n".join(render_board(a, board_breakdown(db, a)) for a in args.board)
+        print(text)
+        if args.markdown:
+            Path(args.markdown).write_text(text, encoding="utf-8", newline="\n")
+        return 0
     bodies = thin_bodies(db)
     report = {
         "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

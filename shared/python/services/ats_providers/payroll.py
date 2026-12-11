@@ -47,6 +47,7 @@ import json
 import re
 import time as _time
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlparse
 
 from services.ats_providers.base import (DATE_EXACT, DATE_UNKNOWN, AtsProvider,
                                          ChallengeError, CrawlPolicy, Endpoint,
@@ -142,6 +143,23 @@ def _job_posting_ld(body: str) -> Optional[Dict[str, Any]]:
 # UKG / UltiPro
 # ---------------------------------------------------------------------------
 
+def ukg_opportunity(body: str) -> Dict[str, Any]:
+    """The `CandidateOpportunityDetail({...})` object a UKG posting page is
+    rendered from, or {}. Parsed as data (JSON), never run."""
+    marker = "CandidateOpportunityDetail("
+    i = (body or "").find(marker)
+    if i < 0:
+        return {}
+    start = body.find("{", i + len(marker))
+    if start < 0 or start - (i + len(marker)) > 20:
+        return {}
+    try:
+        obj, _ = json.JSONDecoder(strict=False).raw_decode(body[start:])
+    except ValueError:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
 class UkgProvider(AtsProvider):
     """UKG Ready / UltiPro Recruiting public job boards."""
 
@@ -149,7 +167,13 @@ class UkgProvider(AtsProvider):
     label = "UKG"
 
     termless = True
-    has_detail = False          # the listing already carries a description
+    #: Since 2026-12-11. The listing's `BriefDescription` is a summary cut at
+    #: about 800 characters (2,822 open UKG postings, every one under 1,000),
+    #: and the posting page holds the whole text (Roper: 800 -> 9,676).
+    has_detail = True
+    #: The posting page is the apply link.
+    detail_is_apply_url = True
+    detail_revision = 2
     date_confidence = DATE_EXACT
     policy = _POLICY
 
@@ -267,10 +291,12 @@ class UkgProvider(AtsProvider):
         posted = "" if looks_minted_now(posted_raw) else to_iso(posted_raw)
         location = self._location_of(raw)
         full_time = raw.get("FullTime")
+        page = f"{board}/OpportunityDetail?opportunityId={rid}"
         return RawJob(
             source_job_id=rid,
             title=title[:200],
-            apply_url=f"{board}/OpportunityDetail?opportunityId={rid}",
+            apply_url=page,
+            detail_url=page,
             location=location,
             posted_at=posted,
             date_confidence=DATE_EXACT if posted else DATE_UNKNOWN,
@@ -283,6 +309,34 @@ class UkgProvider(AtsProvider):
             extra={"requisition_number": str(raw.get("RequisitionNumber")
                                              or "")},
         )
+
+    def fetch_detail(self, endpoint: Endpoint, job: RawJob,
+                     ctx: FetchContext) -> Optional[RawJob]:
+        """The whole description from the posting page, which renders from a
+        `CandidateOpportunityDetail({...})` object carrying `Description`."""
+        url = str(job.detail_url or job.apply_url or "")
+        parsed = urlparse(url)
+        # Only a UKG posting page: the URL can come back from storage.
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in self.api_hosts \
+                or "/opportunitydetail" not in parsed.path.lower():
+            return None
+        status, body = ctx.get_text(url, params={},
+                                    timeout=self.policy.detail_timeout,
+                                    vendor=self.vendor)
+        if self.policy.is_challenge(status, body or ""):
+            raise ChallengeError(self.vendor, status)
+        if status != 200 or not body:
+            return None
+        opportunity = ukg_opportunity(body)
+        description = html_to_text(str(opportunity.get("Description") or ""))[:15000]
+        if not description:
+            return None
+        posted_raw = opportunity.get("PostedDate")
+        posted = "" if looks_minted_now(posted_raw) else to_iso(posted_raw)
+        return RawJob(source_job_id=job.source_job_id, title=job.title,
+                      apply_url=job.apply_url, description=description,
+                      posted_at=posted or job.posted_at,
+                      date_confidence=DATE_EXACT if (posted or job.posted_at) else DATE_UNKNOWN)
 
     @staticmethod
     def _location_of(raw: Dict[str, Any]) -> str:
