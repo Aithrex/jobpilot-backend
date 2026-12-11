@@ -195,3 +195,65 @@ def test_generated_own_sites_are_career_pages_seeds():
         assert row["extra"].get("requisition_ids") is True
         assert "myworkday" not in row["host"]
     assert len({m["member_key"] for m in sitemap}) == len(sitemap)
+
+
+# -- pages with no schema.org JobPosting (2026-12-11) -------------------------
+
+def _phenom_page(title="Product Advisor III", req="R241089"):
+    ddo = {"jobDetail": {"data": {"job": {
+        "title": title, "jobRequisitionId": req, "postedDate": "2026-12-10T00:00:00.000+0000",
+        "cityStateCountry": "Pittsburgh, Pennsylvania, United States of America",
+        "country": "United States of America", "companyName": "PNC", "isRemote": False,
+        "description": "<h1>Overview</h1><p>%s</p>" % ("Advise clients on products. " * 30)}}}}
+    return ("<html><head><title>PNC</title></head><body><script>var phApp = phApp || {};"
+            "phApp.ddo = %s; phApp.sessionParams = {};</script></body></html>" % json.dumps(ddo))
+
+
+def _labelled_page(link=True, h1=True):
+    wd = ('<a href="https://cat.wd5.myworkdayjobs.com/en-US/CaterpillarCareers/job/Peoria-IL/'
+          'Accounting-Associate_R0000408286-1/apply">Apply</a>') if link else ""
+    head = "<h1>Accounting Associate</h1>" if h1 else "<div class=\"t\">Accounting Associate</div>"
+    return ('<html><head><meta property="og:title" content="Accounting Associate - Example Careers">'
+            '</head><body><nav><h1>Menu</h1></nav>%s<div>\nLocation\nPeoria, Illinois, United States\n'
+            'Date Posted\nFriday, December 11, 2026\nJob Type\nRegular\n</div><div>%s</div>%s'
+            '<footer>Privacy</footer></body></html>' % (head, "Reconcile the ledger every month. " * 30, wd))
+
+
+def test_phenom_embedded_job_is_read_with_its_requisition():
+    url = job_url(0)
+    ep, ctx, asked, _ = setup(n_jobs=1, pages={url: (200, _phenom_page())})
+    rows = list(registry.get("job_sitemap").list_jobs(ep, ctx))
+    assert [r.source_job_id for r in rows] == ["R241089"]
+    row = rows[0]
+    assert row.title == "Product Advisor III" and row.posted_at.startswith("2026-12-10")
+    assert "Pittsburgh" in row.location and "Advise clients" in row.description
+
+
+def test_labelled_page_reads_heading_fields_and_bare_requisition():
+    found = js.labelled_job(_labelled_page())
+    assert found["title"] == "Accounting Associate"
+    assert found["requisition"] == "R0000408286"          # repost suffix "-1" dropped
+    assert found["location"] == "Peoria, Illinois, United States"
+    assert found["posted_at"].startswith("2026-12-11")
+    assert "Reconcile the ledger" in found["description"] and "Menu" not in found["description"]
+
+
+def test_labelled_page_needs_a_workday_requisition_and_real_text():
+    assert js.labelled_job(_labelled_page(link=False)) == {}
+    assert js.labelled_job("<html><body><h1>Jobs</h1>"
+                           '<a href="https://x.wd1.myworkdayjobs.com/s/job/a/b_R1/apply">x</a></body></html>') == {}
+    # The requisition can come from a Clinch-style path instead of a link.
+    found = js.labelled_job(_labelled_page(link=False), "https://c.example.com/en/jobs/r342366/talent-lead/")
+    assert found["requisition"] == "R342366"
+
+
+def test_labelled_page_without_a_heading_uses_its_own_title():
+    found = js.labelled_job(_labelled_page(h1=False))
+    assert found["title"] == "Accounting Associate"
+
+
+def test_bare_requisition_keeps_hyphenated_ids():
+    assert js._bare_requisition("R39892-1") == "R39892"
+    assert js._bare_requisition("2133955-12") == "2133955"
+    assert js._bare_requisition("R-118759") == "R-118759"
+    assert js._bare_requisition("2026-60369") == "2026-60369"

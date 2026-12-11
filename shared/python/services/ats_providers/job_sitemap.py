@@ -173,7 +173,170 @@ def requisition_from_page(ld: Dict[str, Any], body: str) -> str:
     if ident:
         return ident
     m = _WORKDAY_REQ.search(body or "")
-    return m.group(1) if m else ""
+    return _bare_requisition(m.group(1)) if m else ""
+
+
+def _bare_requisition(req: str) -> str:
+    """`R39892-1` -> `R39892`. A reposted Workday requisition's LINK gains a
+    `-N` suffix, but the crawl stored the listing's bare number
+    (`bulletFields[0]`), and the feed merges on that. `R-118759` keeps its
+    hyphen: the suffix is one or two digits, never the number itself."""
+    return re.sub(r"(?<=\d)-\d{1,2}$", "", req or "")
+
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def _iso_date(raw: str) -> str:
+    """An ISO date from the shapes careers sites print, or `` (never now())."""
+    text = (raw or "").strip()
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m:
+        y, mo, d = map(int, m.groups())
+    else:
+        m = re.search(r"([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})", text)
+        if not m or m.group(1).lower() not in _MONTHS:
+            return ""
+        y, mo, d = int(m.group(3)), _MONTHS[m.group(1).lower()], int(m.group(2))
+    try:
+        return datetime(y, mo, d, tzinfo=timezone.utc).isoformat()
+    except ValueError:
+        return ""
+
+
+def phenom_job(body: str) -> Dict[str, Any]:
+    """The job Phenom embeds in its own page (`phApp.ddo.jobDetail.data.job`).
+
+    Phenom sites that publish no JobPosting still render every job page from
+    this object: title, requisition, posting date, place and the full
+    description (PNC, Michaels; measured 2026-12-11)."""
+    import json
+    i = (body or "").find("phApp.ddo")
+    if i < 0:
+        return {}
+    start = body.find("{", i)
+    if start < 0 or start - i > 40:
+        return {}
+    try:
+        ddo, _ = json.JSONDecoder(strict=False).raw_decode(body[start:])
+    except ValueError:
+        return {}
+    job = (((ddo.get("jobDetail") or {}).get("data") or {}).get("job") or {}) if isinstance(ddo, dict) else {}
+    if not isinstance(job, dict):
+        return {}
+    title = re.sub(r"\s+", " ", str(job.get("title") or "")).strip()[:300]
+    description = html_to_text(str(job.get("description") or ""))[:15000]
+    if not title or len(description) < 200:
+        return {}
+    posted = _iso_date(str(job.get("postedDate") or job.get("dateCreated") or ""))
+    return {
+        "title": title,
+        "location": str(job.get("cityStateCountry") or job.get("location") or "")[:200],
+        "country": str(job.get("country") or "")[:80],
+        "posted_at": posted,
+        "raw_posted": str(job.get("postedDate") or "")[:40],
+        "employment_type": str(job.get("type") or job.get("employeeType") or "")[:80],
+        "description": description,
+        "requisition": str(job.get("jobRequisitionId") or job.get("reqId") or job.get("jobId") or "")[:80],
+        "hiring_org": str(job.get("companyName") or "")[:120],
+        "remote": bool(job.get("isRemote")) and str(job.get("isRemote")).lower() != "false",
+        "format": "phenom_ddo",
+    }
+
+
+_DROP_BLOCKS = re.compile(r"<(script|style|noscript|svg|header|nav|footer|form|iframe)\b.*?</\1\s*>",
+                          re.S | re.I)
+_LABEL = r"(?im)^\s*{label}\s*:?\s*$\n\s*(.+?)\s*$|^\s*{label}\s*:\s*(.+?)\s*$"
+
+
+def _labelled(text: str, *labels: str) -> str:
+    for label in labels:
+        m = re.search(_LABEL.format(label=label), text)
+        if m:
+            return (m.group(1) or m.group(2) or "").strip()
+    return ""
+
+
+def _meta(body: str, name: str) -> str:
+    m = re.search(r'<meta[^>]+(?:property|name)=["\']%s["\'][^>]+content=["\']([^"\']*)' % re.escape(name),
+                  body, re.I)
+    return m.group(1).strip() if m else ""
+
+
+_URL_REQ = re.compile(r"/jobs?/(r[-_]?\d{4,}(?:[-_]\d+)?)(?:/|$)", re.I)
+
+
+def _page_title(body: str) -> str:
+    """The page's own title from og:title or <title>, with the site name and
+    a trailing requisition number cut off: "Hospice Aide Full-time - 2026-60369
+    - Compassus Careers" -> "Hospice Aide Full-time"."""
+    from html import unescape
+    raw = _meta(body, "og:title")
+    if not raw:
+        m = re.search(r"<title[^>]*>(.*?)</title>", body or "", re.S | re.I)
+        raw = m.group(1) if m else ""
+    title = re.sub(r"\s+", " ", unescape(raw)).strip().split(" | ")[0]
+    title = re.sub(r"\s+[-\u2013]\s+[^-\u2013]*\bcareers?\b.*$", "", title, flags=re.I)
+    title = re.sub(r"\s+[-\u2013]\s+[A-Za-z]{0,4}-?\d[\w-]*$", "", title)
+    return title.strip()
+
+
+def labelled_job(body: str, url: str = "") -> Dict[str, Any]:
+    """A job page with no structured data at all, read only where the page
+    itself proves it is ONE job: it carries a link to its Workday posting
+    (the requisition), a heading that is the page's own title, and a body of
+    real length. Place and date come only from fields the page LABELS
+    ("Location", "Date Posted", ...); missing ones stay empty."""
+    from html import unescape
+    m = _WORKDAY_REQ.search(body or "")
+    requisition = m.group(1) if m else ""
+    if not requisition:
+        # Clinch-built sites put the Workday requisition in their own path
+        # (`/en/jobs/r342366/...`) and link Workday only to its login page.
+        m = _URL_REQ.search(urlparse(url).path) if url else None
+        if not m:
+            return {}
+        requisition = "R" + re.sub(r"^[rR][-_]?", "", m.group(1)) if re.match(r"[rR]\d", m.group(1)) \
+            else m.group(1).upper()
+    og_title = unescape(_meta(body, "og:title"))
+    clean = _DROP_BLOCKS.sub(" ", body)
+    h1s = [re.sub(r"\s+", " ", html_to_text(h)).strip() for h in re.findall(r"<h1[^>]*>(.*?)</h1>", clean, re.S | re.I)]
+    title = ""
+    for h in h1s:
+        if h and (not og_title or h.lower() in og_title.lower() or og_title.lower() in h.lower()):
+            title = h
+            break
+    if title:
+        start = clean.lower().find("<h1")
+    else:
+        # No usable heading: the page's own title, and the text from where
+        # that title first appears in the body.
+        title = _page_title(body)
+        body_at = clean.lower().find("<body")
+        text_all = clean[body_at if body_at >= 0 else 0:]
+        at = text_all.find(title) if title else -1
+        start = -1 if at < 0 else (body_at if body_at >= 0 else 0) + at
+    if not title or len(title) > 200 or start < 0:
+        return {}
+    text = html_to_text(clean[start:])
+    if len(text) < 600:
+        return {}
+    location = _labelled(text, "Locations?", "Job Location", "Primary Location", "Work Location")
+    raw_date = _labelled(text, "Date Posted", "Posted Date", "Posted", "Published", "Posting Date")
+    return {
+        "title": title[:300],
+        "location": location[:200],
+        "country": "",
+        "posted_at": _iso_date(raw_date),
+        "raw_posted": raw_date[:40],
+        "employment_type": _labelled(text, "Job Type", "Employment Type", "Contract Type")[:80],
+        "description": text[:15000],
+        "requisition": _bare_requisition(requisition),
+        "hiring_org": "",
+        "remote": False,
+        "format": "labelled_html",
+    }
 
 
 class JobSitemapProvider(AtsProvider):
@@ -298,7 +461,17 @@ class JobSitemapProvider(AtsProvider):
             return entry
         postings = ld_postings(body)
         if not postings:
-            entry["kind"] = "no_jobposting"
+            # Not every careers site publishes a schema.org JobPosting. Two
+            # other shapes carry the same job, tried in order of how much we
+            # can trust them; neither ever guesses a title or a requisition.
+            found = phenom_job(body) or labelled_job(body, url)
+            if not found:
+                entry["kind"] = "no_jobposting"
+                return entry
+            entry.update(found)
+            entry["kind"] = "job"
+            if not entry.get("requisition"):
+                entry["requisition"] = requisition_from_page({}, body)
             return entry
         ld = postings[0]
         title = re.sub(r"\s+", " ", str(ld.get("title") or "")).strip()[:300]
