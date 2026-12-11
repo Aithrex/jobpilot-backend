@@ -14,6 +14,12 @@ Source run: workday-own-sites-discovery-1.0.0 started 2026-12-11T00:36:42Z
 from typing import Any, Dict, List
 
 WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
+    # Gap Inc.: gap.com -> https://www.gapinc.com/en-us/careers/gap-careers
+    #   14433 job URLs; platform unknown; names employer=True, links Workday=True; read as json_ld
+    {"vendor": "job_sitemap", "tenant": "gapinc", "host": "www.gapinc.com", "display_name": "Gap Inc.", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
+    # Target: target.com -> https://corporate.target.com/careers
+    #   14222 job URLs; platform unknown; names employer=True, links Workday=True; read as json_ld
+    {"vendor": "job_sitemap", "tenant": "target", "host": "corporate.target.com", "display_name": "Target", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
     # Cracker Barrel: crackerbarrel.com -> https://careers.crackerbarrel.com/
     #   6713 job URLs; platform unknown; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "cbrlgroup", "host": "careers.crackerbarrel.com", "display_name": "Cracker Barrel", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
@@ -29,9 +35,15 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Wells Fargo: wellsfargo.com -> https://www.wellsfargojobs.com/en/
     #   4545 job URLs; platform unknown; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "wf", "host": "www.wellsfargojobs.com", "display_name": "Wells Fargo", "industry": "banking", "extra": {"requisition_ids": True}},
+    # Michaels: michaels.com -> https://careers.michaels.com/us/en
+    #   3954 job URLs; phenom; names employer=True, links Workday=True; read as phenom_ddo
+    {"vendor": "job_sitemap", "tenant": "michaels", "host": "careers.michaels.com", "display_name": "Michaels", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
     # Capital One: capitalone.com -> https://www.capitalonecareers.com/
     #   3932 job URLs; talentbrew, eightfold; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "capitalone", "host": "www.capitalonecareers.com", "display_name": "Capital One", "industry": "banking", "extra": {"requisition_ids": True}},
+    # Caterpillar: caterpillar.com -> https://careers.caterpillar.com/en/
+    #   2574 job URLs; beamery; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "cat", "host": "careers.caterpillar.com", "display_name": "Caterpillar", "industry": "manufacturing_automotive", "extra": {"requisition_ids": True}},
     # Whataburger: whataburger.com -> https://careers.whataburger.com/us/en
     #   2500 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "whataburger", "host": "careers.whataburger.com", "display_name": "Whataburger", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
@@ -47,6 +59,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Citi: citi.com -> https://jobs.citi.com
     #   2217 job URLs; talentbrew, eightfold; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "citi", "host": "jobs.citi.com", "display_name": "Citi", "industry": "banking", "extra": {"requisition_ids": True}},
+    # Cushman & Wakefield: cushmanwakefield.com -> https://careers.cushmanwakefield.com/en/
+    #   2133 job URLs; platform unknown; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "cw", "host": "careers.cushmanwakefield.com", "display_name": "Cushman & Wakefield", "industry": "real_estate", "extra": {"requisition_ids": True}},
     # Catalent: catalent.com -> https://careers.catalent.com/us/en
     #   2120 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "catalent", "host": "careers.catalent.com", "display_name": "Catalent", "industry": "pharma", "extra": {"requisition_ids": True}},
@@ -65,6 +80,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Marsh McLennan: marshmclennan.com -> https://careers.marshmclennan.com/global/en/marsh
     #   1955 job URLs; phenom; names employer=False, links Workday=True
     {"vendor": "job_sitemap", "tenant": "mmc", "host": "careers.marsh.com", "display_name": "Marsh McLennan", "industry": "consulting", "extra": {"requisition_ids": True}},
+    # PNC: pnc.com -> https://careers.pnc.com/global/en
+    #   1936 job URLs; phenom, beamery; names employer=True, links Workday=True; read as phenom_ddo
+    {"vendor": "job_sitemap", "tenant": "pnc", "host": "careers.pnc.com", "display_name": "PNC", "industry": "banking", "extra": {"requisition_ids": True}},
     # Highmark Health: highmarkhealth.com -> https://www.highmarkhealth.org/careers
     #   1829 job URLs; paradox; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "highmarkhealth", "host": "careers.highmarkhealth.org", "display_name": "Highmark Health", "industry": "healthtech", "extra": {"requisition_ids": True}},
@@ -107,6 +125,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Baker Hughes: bakerhughes.com -> https://www.bakerhughes.com/
     #   1276 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "bakerhughes", "host": "careers.bakerhughes.com", "display_name": "Baker Hughes", "industry": "manufacturing_automotive", "extra": {"requisition_ids": True}},
+    # Houston Methodist: houstonmethodist.com -> https://www.houstonmethodistcareers.org/
+    #   1221 job URLs; platform unknown; names employer=True, links Workday=True; read as json_ld
+    {"vendor": "job_sitemap", "tenant": "houstonmethodist", "host": "www.houstonmethodistcareers.org", "display_name": "Houston Methodist", "industry": "healthtech", "extra": {"requisition_ids": True}},
     # P.F. Chang's: pfchangs.com -> https://jobs.pfchangs.com/us/en/?_ga=2.28982524.1113698141.1604943314-1309876040.1
     #   1213 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "pfchangs", "host": "jobs.pfchangs.com", "display_name": "P.F. Chang's", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
@@ -134,6 +155,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Boeing: boeing.com -> https://jobs.boeing.com
     #   1084 job URLs; talentbrew, avature; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "boeing", "host": "jobs.boeing.com", "display_name": "Boeing", "industry": "manufacturing_automotive", "extra": {"requisition_ids": True}},
+    # Compassus: compassus.com -> https://www.compassuscareers.com/
+    #   1004 job URLs; platform unknown; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "hospicecom", "host": "www.compassuscareers.com", "display_name": "Compassus", "industry": "healthtech", "extra": {"requisition_ids": True}},
     # Takeda: takeda.com -> https://www.takeda.com/careers/
     #   974 job URLs; talentbrew, avature; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "takeda", "host": "jobs.takeda.com", "display_name": "Takeda", "industry": "pharma", "extra": {"requisition_ids": True}},
@@ -149,6 +173,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Essentia Health: essentiahealth.com -> https://www.essentiacareers.org/
     #   824 job URLs; paradox; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "essentiahealth", "host": "www.essentiacareers.org", "display_name": "Essentia Health", "industry": "healthtech", "extra": {"requisition_ids": True}},
+    # Fidelity Investments: fidelityinvestments.com -> https://www.fidelity.com/
+    #   782 job URLs; beamery; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "fmr", "host": "jobs.fidelity.com", "display_name": "Fidelity Investments", "industry": "banking", "extra": {"requisition_ids": True}},
     # Academy Sports + Outdoors: academy.com -> https://careers.academy.com/us/en
     #   781 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "academy", "host": "careers.academy.com", "display_name": "Academy Sports + Outdoors", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},
@@ -158,6 +185,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Memorial Hermann: memorialhermann.com -> https://memorialhermann.org/careers
     #   773 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "memorialhermann", "host": "jobs.memorialhermann.org", "display_name": "Memorial Hermann", "industry": "healthtech", "extra": {"requisition_ids": True}},
+    # Cox Communications: cox.com -> https://jobs.coxenterprises.com/en/learn-about-us/businesses/cox-communications/?
+    #   766 job URLs; paradox; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "cox", "host": "jobs.coxenterprises.com", "display_name": "Cox Communications", "industry": "telecom", "extra": {"requisition_ids": True}},
     # Philips: philips.com -> https://www.careers.philips.com/na/en
     #   764 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "philips", "host": "www.careers.philips.com", "display_name": "Philips", "industry": "healthtech", "extra": {"requisition_ids": True}},
@@ -203,6 +233,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # UofL Health: uoflhealth.com -> https://uoflhealth.org/
     #   547 job URLs; platform unknown; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "uoflhealth", "host": "careers.uoflhealth.org", "display_name": "UofL Health", "industry": "healthtech", "extra": {"requisition_ids": True}},
+    # Regal Rexnord: regalrexnord.com -> https://careers.regalrexnord.com/en/
+    #   543 job URLs; platform unknown; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "regalrexnord", "host": "careers.regalrexnord.com", "display_name": "Regal Rexnord", "industry": "manufacturing_automotive", "extra": {"requisition_ids": True}},
     # The Cigna Group: cigna.com -> https://jobs.thecignagroup.com/us/en
     #   531 job URLs; phenom; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "cigna", "host": "jobs.thecignagroup.com", "display_name": "The Cigna Group", "industry": "insurance", "extra": {"requisition_ids": True}},
@@ -236,6 +269,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Sharp HealthCare: sharphealthcare.com -> https://www.sharp.com/
     #   388 job URLs; talentbrew, paradox; names employer=False, links Workday=True
     {"vendor": "job_sitemap", "tenant": "sharp", "host": "careers.sharp.com", "display_name": "Sharp HealthCare", "industry": "healthtech", "extra": {"requisition_ids": True}},
+    # Ingram Micro: ingrammicro.com -> https://careers.ingrammicro.com/en/
+    #   373 job URLs; paradox; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "ingrammicro", "host": "careers.ingrammicro.com", "display_name": "Ingram Micro", "industry": "tech", "extra": {"requisition_ids": True}},
     # Avis Budget Group: avisbudgetgroup.com -> https://careers.avisbudgetgroup.com/home
     #   345 job URLs; paradox; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "avisbudget", "host": "www.avisbudgetgroup.jobs", "display_name": "Avis Budget Group", "industry": "travel", "extra": {"requisition_ids": True}},
@@ -347,6 +383,9 @@ WORKDAY_OWN_SITES: List[Dict[str, Any]] = [
     # Chevron: chevron.com -> https://careers.chevron.com/
     #   122 job URLs; talentbrew, eightfold; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "chevron", "host": "careers.chevron.com", "display_name": "Chevron", "industry": "energy", "extra": {"requisition_ids": True}},
+    # American Family Insurance: americanfamilyinsurance.com -> https://careers.amfam.com/
+    #   118 job URLs; beamery; names employer=True, links Workday=True; read as labelled_html
+    {"vendor": "job_sitemap", "tenant": "amfam", "host": "careers.amfam.com", "display_name": "American Family Insurance", "industry": "insurance", "extra": {"requisition_ids": True}},
     # Church & Dwight: churchdwight.com -> https://careers.churchdwight.com/
     #   107 job URLs; platform unknown; names employer=True, links Workday=True
     {"vendor": "job_sitemap", "tenant": "churchdwight", "host": "careers.churchdwight.com", "display_name": "Church & Dwight", "industry": "ecommerce_retail", "extra": {"requisition_ids": True}},

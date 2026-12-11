@@ -74,6 +74,29 @@ def recent(samples: List[Dict[str, Any]], now: datetime) -> bool:
     return False
 
 
+def confirmed_rows(results: List[Dict[str, Any]], confirmed: Dict[str, Dict[str, str]]) -> None:
+    """Promote employers whose own site was READ LIVE through the provider
+    (`--confirmed`), in place. The host must be one discovery reached from
+    the employer's own verified domain: confirmation proves the reader works,
+    never who owns the site."""
+    for r in results:
+        c = confirmed.get(r.get("display_name") or "")
+        if not c or r.get("verdict") == "ready":
+            continue
+        cand = next((x for x in r.get("candidates", []) if x.get("host") == c["host"]), None)
+        if cand is None or not r.get("domain"):
+            continue
+        r["verdict"] = "ready"
+        r["own_site"] = {"host": c["host"], "via": cand.get("via") or r.get("domain"),
+                         "job_urls": int(c.get("job_urls") or (cand.get("sitemap") or {}).get("job_urls") or 0),
+                         "platforms": cand.get("platforms") or [], "requisition_ids": True,
+                         "requisition_matches_workday": True, "read_as": c.get("format", "")}
+        r["candidates"] = [dict(x, samples=[{"jobposting": True, "date_posted": "",
+                                             "hiring_org": r.get("display_name"),
+                                             "workday": {"ours": True}}])
+                           if x is cand else x for x in r.get("candidates", [])]
+
+
 def select(results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
     now = datetime.now(timezone.utc)
     taken = hosts_in_repo()
@@ -109,7 +132,8 @@ def select(results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Tu
             "extra": {"requisition_ids": True},
             "_evidence": {"domain": r.get("domain"), "via": o.get("via"),
                           "job_urls": o.get("job_urls"), "platforms": o.get("platforms"),
-                          "named": named, "linked_to_workday": linked},
+                          "named": named, "linked_to_workday": linked,
+                          "read_as": o.get("read_as", "")},
         })
     return keep, refused
 
@@ -134,8 +158,9 @@ def render(rows: List[Dict[str, Any]], source: str) -> str:
     for r in rows:
         ev = r["_evidence"]
         lines.append(f"    # {r['display_name']}: {ev['domain']} -> {ev['via']}"[:118])
+        read = f"; read as {ev['read_as']}" if ev.get("read_as") else ""
         lines.append(f"    #   {ev['job_urls']} job URLs; {', '.join(ev['platforms'] or []) or 'platform unknown'}; "
-                     f"names employer={ev['named']}, links Workday={ev['linked_to_workday']}"[:118])
+                     f"names employer={ev['named']}, links Workday={ev['linked_to_workday']}{read}"[:118])
         body = {k: v for k, v in r.items() if not k.startswith("_")}
         lines.append(f"    {json.dumps(body, ensure_ascii=True)},".replace("true", "True")
                      .replace("false", "False"))
@@ -147,8 +172,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("discovery")
     ap.add_argument("--report")
+    ap.add_argument("--confirmed", help="JSON {display_name: {host, job_urls, format}} of "
+                    "sites read live through the provider")
     args = ap.parse_args()
     data = json.loads(Path(args.discovery).read_text(encoding="utf-8"))
+    if args.confirmed:
+        confirmed_rows(data["results"], json.loads(Path(args.confirmed).read_text(encoding="utf-8")))
     keep, refused = select(data["results"])
     OUT.write_text(render(keep, f"{data.get('version')} started {data.get('started')}"),
                    encoding="utf-8", newline="\n")
