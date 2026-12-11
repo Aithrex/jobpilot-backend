@@ -72,6 +72,11 @@ VENDOR = "job_sitemap"
 PAGES_PER_RUN = 60
 #: Sitemap documents read per run (an index plus its children).
 MAX_SITEMAPS = 12
+#: Bump when `read_page` learns to read a page shape it could not before. A
+#: cached "not a job" verdict from an older reader is then read again on the
+#: next run instead of waiting out RECHECK_DAYS (a "job" verdict is kept).
+#: 2 = Phenom embedded job + labelled pages + hollow JSON-LD (2026-12-11).
+READER_VERSION = 2
 #: How long a cached page is trusted before it is read again. A posting's
 #: text rarely changes; its presence is what the sitemap re-proves every run.
 RECHECK_DAYS = 14
@@ -203,6 +208,15 @@ def _iso_date(raw: str) -> str:
         return datetime(y, mo, d, tzinfo=timezone.utc).isoformat()
     except ValueError:
         return ""
+
+
+def _hollow(ld: Dict[str, Any]) -> bool:
+    """A JobPosting with no real description: empty, the literal "None"
+    (Avature has published that), or just the title again. Its page is then
+    read by the other readers, and the JobPosting is kept only if they fail."""
+    text = html_to_text(str(ld.get("description") or "")).strip()
+    title = str(ld.get("title") or "").strip().lower()
+    return len(text) < 200 or text.lower() in ("none", "null", "n/a", title)
 
 
 def phenom_job(body: str) -> Dict[str, Any]:
@@ -452,14 +466,16 @@ class JobSitemapProvider(AtsProvider):
         that is merely not a job; a challenge still raises."""
         from services.ats_providers.own_site import _ld_date, _ld_location, ld_postings
         status, body = self._get(url, endpoint, ctx, robots, self.policy.detail_timeout)
-        entry: Dict[str, Any] = {"checked_at": _now().isoformat(), "status": status or 0}
+        entry: Dict[str, Any] = {"checked_at": _now().isoformat(), "status": status or 0,
+                                 "reader": READER_VERSION}
         if status in (404, 410):
             entry["kind"] = "gone"
             return entry
         if status != 200:
             entry["kind"] = "error"
             return entry
-        postings = ld_postings(body)
+        postings = [ld for ld in ld_postings(body) if not _hollow(ld)] or \
+            ([] if (phenom_job(body) or labelled_job(body, url)) else ld_postings(body)[:1])
         if not postings:
             # Not every careers site publishes a schema.org JobPosting. Two
             # other shapes carry the same job, tried in order of how much we
@@ -540,6 +556,9 @@ class JobSitemapProvider(AtsProvider):
                     fresh = datetime.fromisoformat(entry["checked_at"]).timestamp() >= stale_before
                 except (KeyError, ValueError, TypeError):
                     fresh = False
+            if entry and entry.get("kind") == "no_jobposting" \
+                    and int(entry.get("reader") or 1) < READER_VERSION:
+                fresh = False                       # a newer reader may read it now
             if entry and fresh and entry.get("kind") in ("job", "no_jobposting", "gone"):
                 ready.append((url, entry))
             else:

@@ -251,3 +251,42 @@ class TestFetchJd:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# ===========================================================================
+# Pasted careers pages: the crawler's page readers, not the whole page
+# ===========================================================================
+
+class TestJobPageText:
+    _BODY = "Build reliable payment systems for millions of customers. " * 12
+
+    def _serve(self, monkeypatch, html):
+        monkeypatch.setattr(jf.socket, "getaddrinfo", lambda *a, **k: _addrinfo(PUBLIC_IP))
+        monkeypatch.setattr(jf.requests, "get", lambda url, **kw: FakeResponse(200, html))
+
+    def test_jobposting_in_a_later_block_wins_over_menus(self, monkeypatch):
+        import json
+        blocks = [{"@type": "Organization", "name": "Example"},
+                  {"@type": "JobPosting", "title": "Engineer", "description": "<p>%s</p>" % self._BODY}]
+        html = ("<html><head>%s</head><body><nav>Home Careers Benefits Login</nav>"
+                "<main>Engineer</main><footer>Privacy</footer></body></html>"
+                % "".join('<script type="application/ld+json">%s</script>' % json.dumps(b)
+                          for b in blocks))
+        self._serve(monkeypatch, html)
+        text = jf._fetch_generic_html("https://careers.example.com/job/1")
+        assert text.startswith("Build reliable payment systems")
+        assert "Login" not in text and "Privacy" not in text
+
+    def test_phenom_embedded_job_is_read(self, monkeypatch):
+        import json
+        ddo = {"jobDetail": {"data": {"job": {"title": "Engineer", "jobRequisitionId": "R1",
+                                              "description": "<p>%s</p>" % self._BODY}}}}
+        html = ("<html><body><nav>Menu</nav><script>phApp.ddo = %s; phApp.x = 1;</script>"
+                "</body></html>" % json.dumps(ddo))
+        self._serve(monkeypatch, html)
+        text = jf._fetch_generic_html("https://careers.example.com/global/en/job/R1/Engineer")
+        assert text.startswith("Build reliable payment systems") and "Menu" not in text
+
+    def test_page_with_no_reader_still_returns_its_text(self, monkeypatch):
+        self._serve(monkeypatch, "<html><body><p>%s</p></body></html>" % self._BODY)
+        assert "Build reliable payment systems" in jf._fetch_generic_html("https://x.example.com/j")
