@@ -231,6 +231,10 @@ MEMBER_BUDGET_SECONDS = _env_float("JOB_INGEST_MEMBER_BUDGET", 30.0)
 # one iCIMS tenant eat most of a 90-second shard.
 MEMBER_BUDGET_OVERRIDES: Dict[str, float] = {
     "workday": _env_float("JOB_INGEST_WORKDAY_MEMBER_BUDGET", 45.0),
+    # One sitemap read plus new job pages at one a second. Kept well under the
+    # 90 s shard budget so the shard's detail phase for other members still
+    # runs; the reader stops at this deadline and resumes next run.
+    "job_sitemap": _env_float("JOB_INGEST_JOB_SITEMAP_MEMBER_BUDGET", 50.0),
     "amazon": _env_float("JOB_INGEST_AMAZON_MEMBER_BUDGET", 45.0),
     # Google: 20 rows in 1.3 MB of HTML per page, paced a second apart. A week
     # of US postings is ~30 pages; inside 30s the first live crawl reached
@@ -1365,6 +1369,19 @@ def _endpoint_member(vendor: str, *, tenant: str, site: str = "", host: str = ""
     return member
 
 
+def _workday_own_site_rows() -> Tuple[Dict[str, Any], ...]:
+    """Workday employers' own careers sites (`workday_own_site_catalog`), or ()
+    if that generated module cannot be imported: a bad regeneration must not
+    take the other seeds down with it."""
+    try:
+        from services.workday_own_site_catalog import WORKDAY_OWN_SITES
+        return tuple(WORKDAY_OWN_SITES)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("ingest: workday_own_site_catalog unavailable (%s)",
+                       type(exc).__name__)
+        return ()
+
+
 def _load_seed_members(source: str) -> List[Dict[str, Any]]:
     return [_endpoint_member(row["vendor"], tenant=row["tenant"],
                              site=row.get("site") or "",
@@ -1372,7 +1389,7 @@ def _load_seed_members(source: str) -> List[Dict[str, Any]]:
                              display_name=row.get("display_name") or "",
                              industry=row.get("industry") or "",
                              extra=row.get("extra") or None)
-            for row in _SEED_ENDPOINTS
+            for row in _SEED_ENDPOINTS + _workday_own_site_rows()
             if source_of_vendor(row["vendor"]) == source
             and row["vendor"] in _TERMLESS_ATS]
 
@@ -1748,7 +1765,9 @@ def assert_outbound_url(source: str, url: str) -> str:
 def _own_site_host(member: Dict[str, Any]) -> str:
     """The one host a `careers_page` member may fetch, or "" for every other
     vendor."""
-    if _vendor_of(member) != "careers_page":
+    # `job_sitemap` (an employer's branded careers site read from its sitemap)
+    # is pinned the same way: its host is the employer's, never a vendor's.
+    if _vendor_of(member) not in ("careers_page", "job_sitemap"):
         return ""
     host = str(member.get("host") or member.get("tenant") or "").strip().lower()
     host = host[4:] if host.startswith("www.") else host
@@ -3066,6 +3085,11 @@ def _list_via_provider(member: Dict[str, Any], *, cutoff: datetime,
         return []
     ctx = _provider_fetch_context(member, cutoff=cutoff, deadline=deadline,
                                   stop=stop)
+    if vendor == "job_sitemap":
+        # What each job page said, so a page is fetched once and later runs
+        # list it from here (services/job_sitemap_cache.py).
+        from services.job_sitemap_cache import cache_for
+        ctx.options["page_cache"] = cache_for(endpoint.member_key)
     rows: List[Dict[str, Any]] = []
     # Assume truncated until the provider's generator RUNS OUT, which is the
     # only proof the board was read to its end. Breaking out below, or raising,
