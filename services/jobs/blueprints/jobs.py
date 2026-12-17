@@ -357,7 +357,16 @@ def fetch_jd_route():
                 "error": "Couldn't extract the JD from that URL. Paste the description manually.",
                 "source_kind": kind,
             }), 200
-        return jsonify({"ok": True, "jd_text": text, "source_kind": kind}), 200
+        result = {"ok": True, "jd_text": text, "source_kind": kind}
+        if data.get("title"):
+            try:
+                from services.inventory_feed import description_levels
+                result.update(description_levels(
+                    text, InputSanitizer.sanitize_string(str(data["title"]), max_length=200),
+                    InputSanitizer.sanitize_string(str(data.get("company") or ""), max_length=200)))
+            except Exception as exc:
+                logger.warning("fetch-jd: level unavailable (%s)", type(exc).__name__)
+        return jsonify(result), 200
     except Exception as e:
         logger.error(f"fetch-jd error: {e}")
         return jsonify({"ok": False, "error": "Failed to fetch JD"}), 500

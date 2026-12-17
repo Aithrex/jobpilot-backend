@@ -39,6 +39,30 @@ def resume(monkeypatch):
 
 
 class TestOneScorer:
+    def test_live_level_matches_the_description_before_filtering(self, resume):
+        rows = _live_rows()
+        rows[1].update(description="Requires 6 years of software engineering experience.",
+                       seniority="unknown", level_estimate={"level": "mid"})
+        inventory_feed.score_live_rows(rows, EMAIL)
+        job = next(r for r in rows if r["job_id"] == "d1")
+        assert job["seniority"] == "senior"
+        assert not job.get("level_estimate")
+        assert "_requirements" not in job
+
+    def test_vendor_seniority_is_not_lowered_by_a_shorter_requirement(self, resume):
+        row = _live_rows()[1]
+        row.update(seniority="staff", description="Requires 2 years of engineering experience.")
+        inventory_feed.score_live_rows([row], EMAIL)
+        assert row["seniority"] == "staff"
+
+    def test_live_hint_is_display_only(self, resume):
+        job = _live_rows()[1]
+        job["description"] = "You will mentor junior engineers and own the architecture for our platform."
+        inventory_feed.score_live_rows([job], EMAIL)
+        assert job.get("seniority") in (None, "", "unknown")
+        assert job["level_estimate"]["level"] == "senior"
+
+
     def test_live_cards_are_scored_like_inventory_cards(self, resume):
         rows = inventory_feed.score_live_rows(_live_rows(), EMAIL)
         devops, nurse = rows[0], rows[1]

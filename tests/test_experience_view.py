@@ -27,6 +27,12 @@ class TestResolve:
         assert levels("Junior", 2) == ["entry", "mid"]
         assert levels("Mid-level", 4) == ["mid", "senior"]
 
+    def test_edge_year_cannot_jump_two_levels_from_preference(self):
+        assert levels("Junior", 4) == ["entry", "mid"]
+        assert levels("Mid-level", 7) == ["mid", "senior"]
+        assert levels("Intern / New grad", 2) == ["intern", "entry"]
+        assert levels(None, 4) == ["mid", "senior"]
+
     def test_new_grad_includes_internships(self):
         assert levels("Intern / New grad", 1) == ["intern", "entry"]
 

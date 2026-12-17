@@ -200,6 +200,9 @@ class TestRefresh:
         assert {d["source"] for d in current_db()[bs.SNAPSHOTS].find()} == {"workday", "careers"}
 
     def test_the_budget_reports_what_it_did_not_reach(self, monkeypatch):
+        # Both budget checks can occur in one clock tick.
+        from types import SimpleNamespace
+        monkeypatch.setattr(bs, "time", SimpleNamespace(monotonic=lambda: 42.0))
         monkeypatch.setattr(rs, "run_board_source", lambda *a, **k: _result())
         self._request(USER, NOW)
         self._request(OTHER, NOW - timedelta(minutes=1))

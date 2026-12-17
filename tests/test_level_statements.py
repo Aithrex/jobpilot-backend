@@ -119,3 +119,44 @@ class TestLikelySeniorHint:
     ])
     def test_measured_too_loose_and_left_out(self, body):
         assert jd_profile.read_level_hint(body) is None
+
+
+def test_duration_after_programming_requirement():
+    from services import fit_score as fs
+    title = "C++ Software Engineer"
+    body = "Strong C++ with Linux systems programming (3+ years)"
+    req = fs.extract_requirements(body, title)
+    assert req["required_years"] == 3
+    assert req["job_level"] == "mid"
+    for line in ("Our company has been operating (10 years)",
+                 "Extended warranty (5+ years)", "Degree in software engineering (4 years)"):
+        assert fs.level_from_signals(title, description=line) is None
+
+
+def test_explicit_level_field_only_when_unambiguous():
+    from services import fit_score as fs
+    def read(body):
+        return fs.level_from_signals("Software Engineer", description=body)
+    assert read("Job level: Mid-Level") == "mid"
+    assert read("Seniority level\nSenior") == "senior"
+    assert read("Experience level: Junior") == "entry"
+    assert read("Job level: Mid\nMinimum 6 years of experience.") == "senior"
+    assert read("Job level: Mid or Senior") is None
+    assert read("Job level: Mid\nJob level: Senior") is None
+    assert read("Reports to a senior engineer") is None
+
+
+def test_fetch_jd_includes_the_card_level_when_requested(mock_db, monkeypatch):
+    from _vg_support import load_service_app
+    from flask_jwt_extended import create_access_token
+    from services import jd_fetcher
+    monkeypatch.setattr(jd_fetcher, "fetch_jd", lambda url: ("5+ years of engineering experience", "test"))
+    app = load_service_app("jobs")
+    with app.app_context():
+        token = create_access_token(identity="jd@example.com")
+    response = app.test_client().post("/api/jobs/fetch-jd",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"url": "https://example.org/job", "title": "Software Engineer"})
+    assert response.status_code == 200
+    assert response.get_json()["seniority"] == "senior"
+    assert "requirements" not in response.get_json()
