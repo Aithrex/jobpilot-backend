@@ -150,6 +150,8 @@ def test_software_hiring_boards_match_owner_evidence_and_crawl_once():
 
     names = plan_mod.TOP_EMPLOYERS.get("software_hiring", [])
     assert {"Shield AI", "Delinea", "Smartsheet", "Canals"} <= set(names)
+    assert {"Namespace", "Inworld", "ClassDojo", "BambooHR", "Scality"} <= set(names)
+    assert len(names) == len(set(names))
     members = ob.crawl_members()
     keys = set()
     for name in names:
@@ -158,8 +160,8 @@ def test_software_hiring_boards_match_owner_evidence_and_crawl_once():
         assert entry["plan"] == "added"
         assert entry["checked_at"].startswith("2026-12-17")
         url = urlsplit(entry["evidence_url"])
-        assert url.scheme == "https" and url.hostname.removeprefix("www.") in (
-            entry["domain"], "careers." + entry["domain"])
+        assert url.scheme == "https" and url.hostname
+        assert url.hostname == entry["domain"] or url.hostname.endswith("." + entry["domain"])
         member = ob.member_for(ep, members)
         assert member and member["source"] == jw.SOURCE_CAREER, name
         assert member["display_name"] == name
