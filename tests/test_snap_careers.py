@@ -119,6 +119,36 @@ def test_campaign_code_can_itself_be_the_workday_requisition():
     assert row.source_job_id == "H127RI" and not ctx.listing_truncated
 
 
+@pytest.mark.parametrize("limit", ["member", "shard", "cancel"])
+def test_sitemap_budget_expires_after_first_detail(monkeypatch, limit):
+    from threading import Event
+
+    from services import job_sitemap_cache
+
+    stop = Event()
+    ctx, asked = context([posting(), dict(posting("NEXT"), absolute_url=BOARD + "Other_R1234")],
+                         stop=stop)
+    cache = ctx.options["page_cache"]
+    put = cache.put
+
+    def finish_page(url, entry):
+        put(url, entry)
+        ctx.deadline = 0
+        if limit == "cancel":
+            stop.set()
+
+    monkeypatch.setattr(cache, "put", finish_page)
+    monkeypatch.setattr(worker, "_provider_fetch_context", lambda *a, **kw: ctx)
+    monkeypatch.setattr(job_sitemap_cache, "cache_for", lambda key: cache)
+    member, = [m for m in worker._load_seed_members(worker.SOURCE_CAREER) if m["host"] == SITE.host]
+    rows = worker._list_via_provider(member, cutoff=datetime(2026, 12, 10, tzinfo=UTC),
+                                     deadline=0 if limit == "shard" else float("inf"), stop=stop)
+    assert asked == [BASE + "/robots.txt", BASE + "/jobs", BASE + "/job?id=H127RI"]
+    assert member["_listing_truncated"]
+    expected = ["job_sitemap-snapchat:R0047689"] if limit == "member" else []
+    assert [r["source_job_id"] for r in rows] == expected
+
+
 def test_snap_locations_and_identity_survive_ingestion(monkeypatch):
     from services import inventory_feed, job_inventory_service, job_sitemap_cache
 
