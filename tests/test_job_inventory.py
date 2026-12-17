@@ -73,6 +73,32 @@ def test_upsert_is_idempotent_on_duplicate_delivery(db):
     assert doc["last_seen_at"] == stored(NOW + timedelta(minutes=5))
 
 
+@pytest.mark.parametrize("title,level,years", [
+    ("(Senior) Python Developer (m/w/d)", "senior", None),
+    ("Network Engineer", "mid", 3),
+])
+def test_unchanged_recrawl_keeps_the_parsed_level(db, title, level, years):
+    raw = _raw(title=title, description="Maintain distributed services.")
+    first = inv.upsert_posting(raw, now=NOW)
+    inv.mark_requirements_parsed("workday", "REQ-1001", first["content_hash"],
+                                 {"job_level": level, "required_years": years}, now=NOW)
+    again = inv.upsert_posting(raw, now=NOW + timedelta(hours=1))
+    assert not again["needs_parse"]
+    doc = db.job_postings.find_one({})
+    assert doc["seniority"] == doc["tech"]["seniority"] == level
+    if years is not None:
+        assert doc["tech"]["required_years_min"] == years
+
+    # A new explicit vendor band or a new body must not inherit the old level.
+    inv.upsert_posting(dict(raw, seniority="staff"), now=NOW + timedelta(hours=2))
+    assert db.job_postings.find_one({})["seniority"] == "staff"
+    changed = inv.upsert_posting(dict(raw, description="Different responsibilities."),
+                                 now=NOW + timedelta(hours=3))
+    assert changed["needs_parse"]
+    assert db.job_postings.find_one({})["seniority"] == inv.normalize_posting(
+        dict(raw, description="Different responsibilities."))["seniority"]
+
+
 def test_upsert_normalizes_identity_and_taxonomy(db):
     inv.upsert_posting(_raw(), now=NOW)
     doc = db.job_postings.find_one({})

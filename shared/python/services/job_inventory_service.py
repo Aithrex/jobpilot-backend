@@ -1499,6 +1499,25 @@ def upsert_posting(
         or prev_req.get("extractor_version") != EXTRACTOR_VERSION
     )
 
+    # The unchanged listing can be less informative than its full parse.
+    # No parser will run again here, so restore the filter and card fields
+    # only if this body, its parsed band and the unknown listing still match.
+    level = prev_req.get("job_level")
+    if not needs_parse and doc.get("seniority") == SENIORITY_UNKNOWN and level in SENIORITY_LEVELS:
+        recovered = {"seniority": level}
+        if isinstance(doc.get("tech"), dict):
+            recovered["tech.seniority"] = level
+            if prev_req.get("required_years") is not None:
+                recovered["tech.required_years_min"] = prev_req["required_years"]
+        _postings().update_one(
+            {**key, "content_hash": doc["content_hash"], "seniority": SENIORITY_UNKNOWN,
+             "requirements.source_content_hash": doc["content_hash"],
+             "requirements.extractor_version": EXTRACTOR_VERSION,
+             "requirements.job_level": level,
+             "requirements.required_years": prev_req.get("required_years")},
+            {"$set": recovered},
+        )
+
     return {
         "job_id": job_id,
         "created": created,
