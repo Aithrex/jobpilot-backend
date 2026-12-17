@@ -658,10 +658,83 @@ HEALTH_CHECKS: Dict[str, Dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 # Owner priority: top hiring employers per domain (2026-10-21)
 # ---------------------------------------------------------------------------
+def _software_board(domain: str, vendor: str, tenant: str, career_url: str, *,
+                    industry: str = "tech", state: str = "CHAIN",
+                    evidence_url: str = "") -> Dict[str, Any]:
+    return dict(domain=domain, state=state, plan="added", endpoint=_ep(vendor, tenant),
+                where="career_pages_catalog", industry=industry, checked_at="2026-12-17T00:00:00Z",
+                career_url=career_url, evidence_url=evidence_url or career_url)
+
+
+# See docs/coverage/software-hiring-2026-12.md for posting and ownership evidence.
+SOFTWARE_HIRING = {
+    "Agent Dynamics": _software_board("agentdynamics.ai", "ashby", "agentdynamics",
+        "https://www.agentdynamics.ai/"),
+    "Apex Space": _software_board("apexspace.com", "ashby", "apex-technology-inc",
+        "https://www.apexspace.com/careers", industry="aerospace_defense"),
+    "Blee": _software_board("blee.com", "ashby", "Blee",
+        "https://www.blee.com/careers"),
+    "Bretton AI": _software_board("bretton.com", "ashby", "brettonai",
+        "https://www.bretton.com/careers", industry="fintech", state="CONFIG"),
+    "Canals": _software_board("canals.ai", "ashby", "canals",
+        "https://www.canals.ai/careers"),
+    "CentralReach": _software_board("centralreach.com", "greenhouse", "centralreach",
+        "https://centralreach.com/careers/", industry="healthtech"),
+    "Delinea": _software_board("delinea.com", "ashby", "delinea",
+        "https://delinea.com/careers"),
+    "General Medicine": _software_board("generalmedicine.co", "ashby", "general-medicine",
+        "https://generalmedicine.co/company/careers", industry="healthtech"),
+    "Kaluza": _software_board("kaluza.com", "ashby", "kaluza",
+        "https://www.kaluza.com/careers", industry="energy"),
+    "Kira Learning": _software_board("kira-learning.com", "ashby", "kira",
+        "https://www.kira-learning.com/about", industry="education"),
+    "Lightspeed Commerce": _software_board("lightspeedhq.com", "ashby", "lightspeedhq",
+        "https://www.lightspeedhq.com/careers/",
+        evidence_url="https://www.lightspeedhq.com/careers/job/senior-software-developer/2f81978d-f9d2-4920-97b0-95f406bb4716/"),
+    "LiveRamp": _software_board("liveramp.com", "ashby", "liveramp-inc",
+        "https://liveramp.com/careers"),
+    "Metropolis": _software_board("metropolis.io", "greenhouse", "metropolis",
+        "https://www.metropolis.io/careers"),
+    "Monaco": _software_board("monaco.com", "ashby", "monaco",
+        "https://www.monaco.com/careers"),
+    "Nebulock": _software_board("nebulock.io", "ashby", "nebulock",
+        "https://nebulock.io/careers", state="CONFIG"),
+    "Netic": _software_board("netic.ai", "ashby", "netic",
+        "https://www.netic.ai/company"),
+    "Obviant": _software_board("obviant.com", "ashby", "obviant",
+        "https://www.obviant.com/careers"),
+    "OpenArt": _software_board("openart.ai", "ashby", "openart",
+        "https://openart.ai/careers/"),
+    "Outset": _software_board("outset.ai", "ashby", "outset",
+        "https://outset.ai/"),
+    "Posh AI": _software_board("posh.ai", "ashby", "posh-ai",
+        "https://www.posh.ai/careers", industry="fintech"),
+    "Revel": _software_board("revel.io", "ashby", "revel",
+        "https://www.revel.io/careers", state="CONFIG"),
+    "Rillet": _software_board("rillet.com", "ashby", "rillet",
+        "https://www.rillet.com/about/careers", industry="fintech"),
+    "Shield AI": _software_board("shield.ai", "ashby", "shield",
+        "https://shield.ai/careers/", industry="aerospace_defense"),
+    "Skylo Technologies": _software_board("skylo.tech", "ashby", "skylo",
+        "https://www.skylo.tech/careers", industry="telecom", state="CONFIG"),
+    "Smartsheet": _software_board("smartsheet.com", "greenhouse", "smartsheetjobads",
+        "https://www.smartsheet.com/careers-list",
+        evidence_url="https://www.smartsheet.com/careers/position/8497149/software-engineering-internship-create-onboarding-learning-team"),
+    "Space Kinetic": _software_board("spacekinetic.com", "greenhouse", "spacekinetic",
+        "https://www.spacekinetic.com/careers", industry="aerospace_defense"),
+    "Sunday Robotics": _software_board("sunday.ai", "ashby", "sunday",
+        "https://www.sunday.ai/"),
+    "Wolt": _software_board("wolt.com", "greenhouse", "wolt",
+        "https://careers.wolt.com/en/jobs", industry="ecommerce_retail",
+        evidence_url="https://careers.wolt.com/en/jobs/1/8262197"),
+}
+
+
 #: ~25 well-known large US hirers per domain (30 for electrical/power, the
 #: measured gap in docs/audit/feed-fidelity.md). A company may matter to two
 #: domains; it is listed once, under the domain it is best known for.
 TOP_EMPLOYERS: Dict[str, Any] = {
+    "software_hiring": list(SOFTWARE_HIRING),
     # November employer-board research: these names must participate in the
     # owner onboarding report as well as carrying a plan and a crawl seed.
     "researched_boards": ["Synopsys", "Charter Communications", "Optum"],
@@ -743,6 +816,7 @@ def _added(*a: Any, **kw: Any) -> Dict[str, Any]:
 
 
 TOP_EMPLOYER_PLAN: Dict[str, Dict[str, Any]] = {
+    **SOFTWARE_HIRING,
     "Synopsys": dict(domain="synopsys.com", state="FRONTEND", plan="added",
                      endpoint=_ep("radancy_talentbrew", "44408", host="careers.synopsys.com"),
                      where="seed", industry="tech", career_url="https://careers.synopsys.com/",

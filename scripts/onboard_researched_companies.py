@@ -56,7 +56,8 @@ deploy; run `--apply` after it is live.
 Usage
 -----
     PYTHONPATH=shared/python python3 scripts/onboard_researched_companies.py
-    ... --validate [--only "Cognite" --only "Swift"] [--cohort leads|top|all]
+    ... --validate [--only "Cognite" --only "Swift"] [--cohort leads|top|software|all]
+    ... --cohort software --validate  # only the software hiring boards, fresh evidence
     ... --write-docs                     # docs/audit/direct-employer-onboarding.{json,md}
     ... --apply                          # OWNER: intake + employers + career_sources
 
@@ -494,6 +495,7 @@ def _entry(name: str, cohort: str) -> Dict[str, Any]:
 
 
 def build_report(*, validations: Dict[str, Dict[str, Any]],
+                 top_names: Optional[Sequence[str]] = None,
                  cohorts: Sequence[str] = ("leads", "top", "health")
                  ) -> Dict[str, Any]:
     members = crawl_members()
@@ -517,6 +519,8 @@ def build_report(*, validations: Dict[str, Dict[str, Any]],
         rows = []
         for top in _top_rows():
             name = top["company"]
+            if top_names is not None and name not in top_names:
+                continue
             entry = _entry(name, "top")
             res = outcome_for(entry, disposition="eligible_direct",
                               validation=validations.get(name), members=members)
@@ -868,6 +872,8 @@ def _validation_targets(cohort: str, only: Sequence[str]) -> List[Tuple[str, Dic
         tables.append(plan_mod.HEALTH_CHECKS)
     if cohort in ("top", "all"):
         tables.append(getattr(plan_mod, "TOP_EMPLOYER_PLAN", {}))
+    if cohort == "software":
+        tables.append(plan_mod.SOFTWARE_HIRING)
     for table in tables:
         for name, entry in table.items():
             if only and name not in only:
@@ -885,7 +891,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--validate", action="store_true",
                     help="live, bounded validation through the providers")
     ap.add_argument("--only", action="append", default=[])
-    ap.add_argument("--cohort", choices=("leads", "top", "all"), default="all")
+    ap.add_argument("--cohort", choices=("leads", "top", "software", "all"), default="all")
     ap.add_argument("--cap", type=int, default=400)
     ap.add_argument("--budget", type=float, default=90.0)
     ap.add_argument("--results", default=str(DOC_JSON),
@@ -894,10 +900,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--apply", action="store_true",
                     help="OWNER ONLY: write intake/employers/career_sources")
     args = ap.parse_args(argv)
+    software = args.cohort == "software"
+    if software and args.write_docs:
+        ap.error("A software-only report cannot replace the full onboarding audit")
+    if software and args.apply and not args.validate:
+        ap.error("Use --validate with --cohort software --apply for fresh board evidence")
 
     validations: Dict[str, Dict[str, Any]] = {}
     prior = Path(args.results)
-    if prior.exists():
+    if not software and prior.exists():
         try:
             doc = json.loads(prior.read_text(encoding="utf-8"))
             for cohort in (doc.get("cohorts") or {}).values():
@@ -908,8 +919,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (OSError, ValueError) as exc:
             print(f"could not read {prior}: {exc}", file=sys.stderr)
 
+    targets = _validation_targets(args.cohort, args.only)
     if args.validate:
-        for name, entry in _validation_targets(args.cohort, args.only):
+        for name, entry in targets:
             sb = entry.get("shared_board") or {}
             res = validate_endpoint(entry["endpoint"], cap=args.cap,
                                     budget=args.budget,
@@ -921,7 +933,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "filtered_non_requisition", "http_statuses", "detail")}}))
             sys.stdout.flush()
 
-    report = build_report(validations=validations)
+    if software:
+        report = build_report(validations=validations, cohorts=("top",),
+                              top_names=[name for name, _ in targets])
+    else:
+        report = build_report(validations=validations)
     for key, cohort in report["cohorts"].items():
         print(f"{key}: denominator={cohort['denominator']} " + json.dumps(
             {k: v for k, v in cohort["counts"].items() if v}))
