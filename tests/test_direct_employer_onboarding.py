@@ -143,6 +143,35 @@ def test_every_added_row_is_served_by_the_crawl_tables_with_its_exact_identity()
         assert m["source"] == jw.source_of_vendor(entry["endpoint"]["vendor"]), name
 
 
+def test_software_hiring_boards_match_owner_evidence_and_crawl_once():
+    from urllib.parse import urlsplit
+
+    from services.career_pages_catalog import CAREER_PAGES_CATALOG
+
+    names = plan_mod.TOP_EMPLOYERS.get("software_hiring", [])
+    assert {"Shield AI", "Delinea", "Smartsheet", "Canals"} <= set(names)
+    members = ob.crawl_members()
+    keys = set()
+    for name in names:
+        entry = plan_mod.TOP_EMPLOYER_PLAN[name]
+        ep = entry["endpoint"]
+        assert entry["plan"] == "added"
+        assert entry["checked_at"].startswith("2026-12-17")
+        url = urlsplit(entry["evidence_url"])
+        assert url.scheme == "https" and url.hostname.removeprefix("www.") in (
+            entry["domain"], "careers." + entry["domain"])
+        member = ob.member_for(ep, members)
+        assert member and member["source"] == jw.SOURCE_CAREER, name
+        assert member["display_name"] == name
+        assert member["industry"] == entry["industry"]
+        assert member["member_key"] == Endpoint(**ep).member_key
+        assert member["member_key"] not in keys
+        keys.add(member["member_key"])
+        rows = [row for row in CAREER_PAGES_CATALOG if row["ats"] == ep["vendor"]
+                and row["slug"].lower() == ep["tenant"].lower()]
+        assert len(rows) == 1 and rows[0]["slug"] == ep["tenant"]
+
+
 def test_added_row_without_a_recorded_validation_is_not_new_validated():
     members = ob.crawl_members()
     entry = plan_mod.LEAD_PLAN["Swift"]
@@ -275,6 +304,45 @@ def test_mats_registration_names_the_employer_board_not_the_shared_vendor_host()
     member = ob.member_for(entry["endpoint"], ob.crawl_members())
     assert registry.get("rippling").board_url(jw._endpoint_from_member(member)) == \
         "https://ats.rippling.com/mats-research"
+
+
+def test_software_cohort_limits_validation_and_registration(monkeypatch, tmp_path):
+    import json
+
+    # Existing results from other boards must never expand a targeted run.
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps({"cohorts": {"leads": {"rows": [
+        {"company": "Swift", "validation": _ok_validation(47)},
+        {"company": "Delinea", "validation": _ok_validation(5)},
+    ]}}}))
+    submitted = []
+    monkeypatch.setattr(ob, "apply_rows", lambda report: submitted.append(report) or [])
+    called = []
+
+    def validate(endpoint, **kwargs):
+        called.append(endpoint["tenant"])
+        return dict(_ok_validation(3), source_reported=3, filtered_non_requisition=0,
+                    http_statuses=[200], detail="")
+
+    monkeypatch.setattr(ob, "validate_endpoint", validate)
+    args = ["--cohort", "software", "--only", "Canals", "--results", str(prior), "--validate"]
+    assert ob.main(args) == 0
+    assert called == ["canals"]
+    assert not submitted
+    assert ob.main(args + ["--apply"]) == 0
+    report, = submitted
+    assert set(report["cohorts"]) == {"top"}
+    row, = report["cohorts"]["top"]["rows"]
+    assert row["company"] == "Canals" and row["outcome"] == ob.NEW_VALIDATED
+    source = ob.registration_records(row, plan_mod.SOFTWARE_HIRING["Canals"])["career_source"]
+    assert source["member_key"] == "ashby-canals" and source["ownership_verified"]
+
+
+@pytest.mark.parametrize("flag", ["--apply", "--write-docs"])
+def test_software_cohort_rejects_unvalidated_writes_and_partial_audit_overwrites(flag):
+    with pytest.raises(SystemExit) as stopped:
+        ob.main(["--cohort", "software", flag])
+    assert stopped.value.code == 2
 
 
 def test_apply_writes_ownership_through_existing_services(mock_db, monkeypatch):
