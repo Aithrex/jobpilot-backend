@@ -14,7 +14,10 @@ publish two things for search engines that make a generic reader possible:
     `identifier` is the Workday requisition number (Sysco `R278661`,
     Capital One `R1007349`, measured 2026-12-10).
 
-So one reader covers every such site, with no per-vendor parser.
+The same cache and pacing also serve a few hand-verified exceptions.
+Snap publishes the index on /jobs. Other employers expose only featured
+jobs or a first results page, which always leave the listing incomplete.
+See employer_job_pages for the site-specific fields and identity checks.
 
 How a run works
 ---------------
@@ -52,12 +55,14 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 from urllib.robotparser import RobotFileParser
 from xml.etree import ElementTree
 
+from services.ats_providers import employer_job_pages, snap_careers
 from services.ats_providers.base import (
     AtsProvider, ChallengeError, CrawlPolicy, DATE_EXACT, DATE_UNKNOWN,
     STATUS_BLOCKED, STATUS_CANDIDATE, STATUS_EMPTY, STATUS_VALIDATED,
@@ -383,6 +388,10 @@ class JobSitemapProvider(AtsProvider):
         return cache if cache is not None else _DictCache(endpoint.member_key)
 
     def board_url(self, endpoint: Endpoint) -> str:
+        if snap_careers.matches(endpoint):
+            return snap_careers.INDEX
+        if endpoint.host == "careers.regeneron.com":
+            return "https://careers.regeneron.com/en/jobs/"
         return f"https://{endpoint.host}/" if endpoint.host else ""
 
     def _own(self, endpoint: Endpoint, url: str) -> bool:
@@ -404,6 +413,7 @@ class JobSitemapProvider(AtsProvider):
             if status not in (200, 404, 410):
                 raise ChallengeError(self.vendor, status, "robots unverified")
             cache[origin] = body if status == 200 else ""
+            ctx.options["_job_sitemap_last_read"] = time.monotonic()
         parser = RobotFileParser()
         parser.parse((cache[origin] or "").splitlines())
         return parser, cache[origin] or ""
@@ -415,7 +425,21 @@ class JobSitemapProvider(AtsProvider):
         from services import web_bot_auth
         if not web_bot_auth.robots_allows(robots, url):
             return None, ""
+        delay = max(robots.crawl_delay(token) or 0 for token in web_bot_auth.ROBOTS_TOKENS)
+        if delay > self.policy.timeout:
+            return None, ""  # never block an entire worker on a long robots delay
+        if delay > self.policy.min_interval:
+            remaining = ctx.options.get("_job_sitemap_last_read", 0) + delay - time.monotonic()
+            if remaining > 0:
+                if time.monotonic() + remaining >= ctx.deadline or ctx.should_stop():
+                    return None, ""
+                if ctx.stop is not None and hasattr(ctx.stop, "wait"):
+                    if ctx.stop.wait(remaining):
+                        return None, ""
+                else:
+                    time.sleep(remaining)
         status, body = ctx.get_text(url, timeout=timeout, vendor=self.vendor)
+        ctx.options["_job_sitemap_last_read"] = time.monotonic()
         if self.policy.is_challenge(status, body or ""):
             raise ChallengeError(self.vendor, status)
         return status, body or ""
@@ -423,7 +447,15 @@ class JobSitemapProvider(AtsProvider):
     def job_urls(self, endpoint: Endpoint, ctx: FetchContext) -> Tuple[List[Tuple[str, str]], bool]:
         """`([(url, lastmod)], complete)` from the member's sitemaps."""
         robots, robots_txt = self._robots(endpoint, ctx)
+        if snap_careers.matches(endpoint):
+            status, body = self._get(snap_careers.INDEX, endpoint, ctx, robots, self.policy.timeout)
+            return snap_careers.listing(body, ctx) if status == 200 else ([], False)
         extra = endpoint.extra or {}
+        if extra.get("featured_board"):
+            base = self.board_url(endpoint)
+            status, body = self._get(base, endpoint, ctx, robots, self.policy.timeout)
+            links = employer_job_pages.featured_urls(base, body) if status == 200 else []
+            return links, False  # rotation off the homepage is not a closure
         queue = [u for u in (extra.get("sitemaps") or _robots_sitemaps(robots_txt))
                  if self._own(endpoint, u)]
         if not queue:
@@ -452,12 +484,17 @@ class JobSitemapProvider(AtsProvider):
                 queue = children + queue
                 continue
             for loc, mod in locs:
+                # INEOS advertises HTTP links in XML. Only request the HTTPS equivalent.
+                if endpoint.host == "careers.ineos.com" and loc.startswith("http://careers.ineos.com/"):
+                    loc = "https:" + loc[5:]
                 if not self._own(endpoint, loc):
                     continue
                 path = urlparse(loc).path
                 if pattern.search(path) and not _NOT_JOB.search(path):
                     found.setdefault(loc, mod)
         ctx.options["job_sitemap_sitemaps_read"] = read
+        if not found and employer_job_pages.HOSTS.get(endpoint.tenant) == endpoint.host:
+            complete = False  # a changed path pattern must not retire the board
         return list(found.items()), complete
 
     def read_page(self, url: str, endpoint: Endpoint, ctx: FetchContext,
@@ -468,14 +505,28 @@ class JobSitemapProvider(AtsProvider):
         status, body = self._get(url, endpoint, ctx, robots, self.policy.detail_timeout)
         entry: Dict[str, Any] = {"checked_at": _now().isoformat(), "status": status or 0,
                                  "reader": READER_VERSION}
+        if snap_careers.matches(endpoint):
+            job = snap_careers.detail(url, body, ctx) if status == 200 else None
+            if not job or not _iso_date(job["raw_posted"]):
+                return dict(entry, kind="error")
+            return dict(entry, **job, posted_at=_iso_date(job["raw_posted"]))
         if status in (404, 410):
             entry["kind"] = "gone"
             return entry
         if status != 200:
             entry["kind"] = "error"
             return entry
-        postings = [ld for ld in ld_postings(body) if not _hollow(ld)] or \
-            ([] if (phenom_job(body) or labelled_job(body, url)) else ld_postings(body)[:1])
+        featured = (endpoint.extra or {}).get("featured_board")
+        custom = bool(featured) or employer_job_pages.HOSTS.get(endpoint.tenant) == endpoint.host
+        if custom:
+            ld = employer_job_pages.posting(endpoint.tenant, body, featured)
+            if not ld or _hollow(ld):
+                other_division = endpoint.tenant == "ineos" and "myworkdayjobs.com" not in body and ld_postings(body)
+                return dict(entry, kind="no_jobposting" if other_division else "error")
+            postings = [ld]
+        else:
+            postings = [ld for ld in ld_postings(body) if not _hollow(ld)] or \
+                ([] if (phenom_job(body) or labelled_job(body, url)) else ld_postings(body)[:1])
         if not postings:
             # Not every careers site publishes a schema.org JobPosting. Two
             # other shapes carry the same job, tried in order of how much we
@@ -495,7 +546,13 @@ class JobSitemapProvider(AtsProvider):
             entry["kind"] = "no_jobposting"
             return entry
         location, country = _ld_location(ld)
-        posted, raw_posted = _ld_date(ld)
+        if custom:
+            raw_posted = str(ld.get("datePosted") or "")
+            posted = _iso_date(raw_posted)
+            if not posted:
+                return dict(entry, kind="error")
+        else:
+            posted, raw_posted = _ld_date(ld)
         employment = ld.get("employmentType") or ""
         employment = ", ".join(map(str, employment)) if isinstance(employment, list) else str(employment)
         org = ld.get("hiringOrganization")
@@ -534,6 +591,7 @@ class JobSitemapProvider(AtsProvider):
             employment_type=entry.get("employment_type") or "",
             remote=True if entry.get("remote") else looks_remote(entry["title"], entry.get("location")),
             extra={"careers_site": endpoint.host,
+                   "locations": entry.get("locations") or [],
                    "hiring_organization": entry.get("hiring_org") or ""},
         )
 
@@ -550,6 +608,10 @@ class JobSitemapProvider(AtsProvider):
         todo: List[Tuple[str, str]] = []
         for url, mod in urls:
             entry = known.get(url)
+            if entry and snap_careers.matches(endpoint) and (
+                entry.get("requisition") != ctx.options["snap_requisitions"].get(url)
+            ):
+                entry = None
             fresh = False
             if entry:
                 try:
@@ -575,6 +637,8 @@ class JobSitemapProvider(AtsProvider):
             fetched += 1
             if entry.get("kind") != "error":
                 cache.put(url, entry)
+            else:
+                complete = False
             ready = [(u, e) for u, e in ready if u != url] + [(url, entry)]
         ctx.options.update({"job_sitemap_urls": len(urls), "job_sitemap_fetched": fetched,
                             "job_sitemap_pending": max(0, len(todo) - fetched)})

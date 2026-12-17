@@ -215,7 +215,7 @@ _STRIP_RE = re.compile(
     r"<(script|style|nav|header|footer|form|noscript|svg)\b.*?</\1>",
     re.IGNORECASE | re.DOTALL)
 _LD_RE = re.compile(
-    r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+    r'<script[^>]*type=["\']application/ld(?:\+|&#x2b;|&#43;)json["\'][^>]*>(.*?)</script>',
     re.IGNORECASE | re.DOTALL)
 _HYDRATION_RES = (
     re.compile(r'<script[^>]*id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
