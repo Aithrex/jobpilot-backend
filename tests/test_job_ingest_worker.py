@@ -895,6 +895,38 @@ def test_dispatch_registers_every_shard_idempotently(db, small_registry):
     assert inv.get_source_state(w.SOURCE_WORKDAY, "s000")["lease_owner"] == "keeper"
 
 
+def test_career_writes_share_a_short_budget_across_boards(db, monkeypatch):
+    # A large board with fetched details used to consume every write slot
+    # before a small board with complete listing bodies got its first one.
+    source = w.SOURCE_CAREER
+    large, small, other = _fake_members(source, 3)
+    small.update(ats="ashby", member_key="ashby-co1")
+    other.update(ats="lever", member_key="lever-co2")
+    monkeypatch.setitem(w.SHARD_COUNTS, source, 1)
+    monkeypatch.setattr(w, "registry_members", lambda src: [large, small, other])
+    body = "Software engineering in Python. " * 60
+    rows = {
+        large["member_key"]: [_row(large, str(i)) for i in range(8)],
+        small["member_key"]: [_row(small, str(i), days_ago=i, description=body) for i in (2, 1)],
+        other["member_key"]: [_row(other, "only", description=body)],
+    }
+    _patch_shard_io(monkeypatch, rows)
+    upsert = inv.upsert_posting
+    clock = [0.0]
+    monkeypatch.setattr(w.time, "monotonic", lambda: clock[0])
+
+    def slow_upsert(*args, **kwargs):
+        clock[0] += 31
+        return upsert(*args, **kwargs)
+
+    monkeypatch.setattr(inv, "upsert_posting", slow_upsert)
+    out = w.run_shard(source, "s000", now=NOW, budget_seconds=90)
+    ids = {d["source_job_id"] for d in db.job_postings.find({"source": source})}
+    assert len(ids) == 3
+    assert {"ashby-co1:1", "lever-co2:only"} <= ids
+    assert out["counts"]["write_skipped_budget"] == 8
+
+
 def test_write_stage_respects_the_shard_budget(db, small_registry, monkeypatch):
     """The write loop is deadline-checked like the IO stages.
 

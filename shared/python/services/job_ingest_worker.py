@@ -117,7 +117,7 @@ import random
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from datetime import datetime, timedelta, timezone
@@ -3825,6 +3825,20 @@ def _record_backlog_miss(src: str, row: Dict[str, Any], member: Dict[str, Any], 
         logger.warning("ingest: recording a detail miss failed: %s", type(exc).__name__)
 
 
+def _interleave_board_writes(details):
+    """Give each board one turn per round, preserving order within a board."""
+    boards = defaultdict(deque)
+    for result in details:
+        (member, _row), _description, _error = result
+        boards[member["member_key"]].append(result)
+    pending = deque(boards.values())
+    while pending:
+        board = pending.popleft()
+        yield board.popleft()
+        if board:
+            pending.append(board)
+
+
 def _needs_http_detail(row: Dict[str, Any], member: Dict[str, Any]) -> bool:
     """Would `fetch_detail` actually make a network request for this row?
 
@@ -4303,9 +4317,14 @@ def run_shard(
         # Body-in-listing rows join the write set without a request; so do the
         # deferred ones, with whatever the listing gave us.
         details = list(details) + [
-            (pair, str(pair[1].get("description") or ""), None)
-            for pair in free_rows + deferred
+            (pair, str(pair[1].get("description") or ""), None) for pair in free_rows
         ]
+        if src == SOURCE_CAREER:
+            # A busy detail queue can consume the entire write budget before
+            # a board that supplied its own descriptions gets a single write.
+            details = list(_interleave_board_writes(details))
+        details.extend((pair, str(pair[1].get("description") or ""), None)
+                       for pair in deferred)
         # What each row's body IS, so the next tick knows whether one is owed.
         attempted_ids = {id(pair[1]) for pair in detail_targets + backlog_targets}
         backlog_ids = {id(pair[1]) for pair in backlog_targets}
