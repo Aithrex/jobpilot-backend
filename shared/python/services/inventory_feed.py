@@ -460,6 +460,10 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
 
     from services.career_pages_catalog import is_marketplace_board
 
+    seniority = doc.get("seniority")
+    if seniority in (None, "", "unknown"):
+        seniority = _requirements_level(doc.get("requirements"), doc.get("title_raw"),
+                                        doc.get("employer_name")) or seniority
     row = {
         # The canonical inventory id, so a tab row can be tailored against and
         # pinned by the same reference the guest path and applications use.
@@ -506,10 +510,10 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         "h1b_sponsor": False,
         "contract_friendly": False,
         "source": _ATS_LABEL.get(ats, "Workday" if doc.get("source") == SOURCE_WORKDAY else "Career Page"),
-        "seniority": doc.get("seniority") or "",
+        "seniority": seniority or "",
         # A likely band from duty wording, only where nothing stated a level
         # (`jd_profile.read_level_hint`). Display only: filters read `seniority`.
-        "level_estimate": level_estimate_of(doc.get("seniority"), doc.get("requirements")),
+        "level_estimate": level_estimate_of(seniority, doc.get("requirements")),
         # Canonical identity, so the client never has to invent one from
         # display strings (which is what produced duplicate cards).
         "dedupe_group_id": doc.get("dedupe_group_id") or doc.get("job_id") or "",
@@ -530,6 +534,25 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
     if is_marketplace_board(row) or str(doc.get("board_kind") or "").lower() == "marketplace":
         row["board_kind"] = "marketplace"
     return row
+
+
+def _requirements_level(requirements: Any, title: Any, company: Any) -> Optional[str]:
+    """Resolve the same stated band used when inventory is parsed."""
+    from services import fit_score
+    req = requirements if isinstance(requirements, dict) else {}
+    years = req.get("required_years")
+    level = req.get("job_level")
+    if level in (None, "", "unknown"):
+        level = fit_score.level_from_signals(title, required_years=years)
+    return fit_score.level_with_employer(level, title, company, years)
+
+
+def description_levels(text: str, title: str, company: str) -> Dict[str, Any]:
+    """Only the level fields travel with an on-demand description."""
+    from services import fit_score
+    req = fit_score.extract_requirements(text, title)
+    level = _requirements_level(req, title, company)
+    return {"seniority": level or "unknown", "level_estimate": level_estimate_of(level, req)}
 
 
 def level_estimate_of(seniority: Any, requirements: Any) -> Optional[Dict[str, str]]:
@@ -762,6 +785,20 @@ def score_live_rows(rows: List[Dict[str, Any]], user_email: str) -> List[Dict[st
                 row["_requirements"] = fit_score.extract_requirements(desc, row.get("title") or "")
             except Exception:  # pragma: no cover - a bad body scores from the title alone
                 pass
+        req = row.get("_requirements")
+        level = _requirements_level(req, row.get("title"), row.get("company"))
+        # Preserve a provider's explicit band. As with title markers, stated
+        # years can raise an entry/mid/senior band but never lower it.
+        prior = row.get("seniority")
+        if prior in fit_score.LEVELS and (prior not in fit_score._YEARS_CAN_RAISE
+                or fit_score._LEVEL_ORDER.get(level, -1) <= fit_score._LEVEL_ORDER[prior]):
+            level = prior
+        if level:
+            row["seniority"] = level
+            if isinstance(req, dict) and req.get("job_level") != level:
+                row["_requirements"] = {**req, "job_level": level}
+        if row.get("seniority") not in (None, "", "unknown"):
+            row.pop("level_estimate", None)
     _score_rows(rows, user_email, skills, years, profile=profile)
     for row in rows:
         if not row.get("level_estimate"):

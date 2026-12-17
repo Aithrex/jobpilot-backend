@@ -370,7 +370,7 @@ def refresh_due(*, budget_seconds: float = 540.0,
     built = 0
     for item in due:
         # At least one board per tick, so a slow box still makes progress.
-        if built and time.monotonic() - started > budget_seconds:
+        if built and time.monotonic() - started >= budget_seconds:
             break
         build_user(item["email"], item["params"], item["sig"])
         built += 1

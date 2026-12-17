@@ -196,7 +196,8 @@ NORMALIZATION_VERSION = 4
 # v17: `_safe_jd_block` now STORES `jd.level_hint`. v15 and v16 read it on
 # every posting and the storage allowlist dropped it, so the card's
 # `level_estimate` was never shown. One more stored-body re-read fills it in.
-EXTRACTOR_VERSION = 17
+# v18: explicit level fields and parenthesized programming experience.
+EXTRACTOR_VERSION = 18
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1

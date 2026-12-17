@@ -1925,6 +1925,13 @@ _EARLY_CAREER_ROLE_JD = re.compile(
 _ENTRY_LEVEL_FIELD = re.compile(
     r"(?:^|\n)\s*(?:[-*•·|]\s*)?(?:(?:job|career|experience|position) level\s*:?\s*)?"
     r"entry[- ]level\s*(?:\n|$)")
+# Whole metadata fields only. A mention of senior teammates or a listing
+# spanning several bands is not a level for this role.
+_LEVEL_FIELD = re.compile(
+    r"(?m)^[ \t]*(?:[-*•·|][ \t]*)?(?:job|experience|career|position|seniority) level"
+    r"[ \t]*:?[ \t]*(?:\n[ \t]*)?(junior|entry|mid|intermediate|senior|staff|principal)"
+    r"(?:[- ]level)?[ \t]*$")
+_FIELD_BANDS = {"junior": "entry", "intermediate": "mid"}
 _INTERN_JD = re.compile(r"(internship|intern\s+program|co[ -]?op\s+(program|term)|"
                         r"summer\s+internship|currently\s+enrolled)")
 
@@ -1967,6 +1974,10 @@ def level_from_signals(title: Any, *, description: Any = "",
                        _required_years(_norm(title)))
     by_years = _level_from_years(years)
 
+    if not stated and body:
+        fields = {_FIELD_BANDS.get(v, v) for v in _LEVEL_FIELD.findall(body)}
+        if len(fields) == 1:
+            stated = fields.pop()
     if stated:
         # The employer's word for the level, RAISED - never lowered - by the
         # years the same posting asks for. "Associate Engineer, 6+ years" and
@@ -2337,6 +2348,10 @@ _YEARS_NOT_EXPERIENCE = re.compile(
     r"(?<![a-z])ago(?![a-z])|in a row|consecutive|top workplace|best place|"
     r"or older|(?<![a-z])of age(?![a-z])|from (?:the )?date|of hire|"
     r"as an? (?:great|top|leading|best|trusted|proud)(?![a-z])|workplace")
+# A qualification written backwards, e.g. "Linux systems programming (3+ years)".
+_TECH_DURATION = re.compile(
+    r"\b(?:systems? programming|programming|software (?:development|engineering)|"
+    r"backend development|frontend development|web development|coding) *\(\s*$")
 _YEARS_WINDOW_BEFORE = re.compile(
     r"(?:within|in|during|over|for) (?:the )?(?:past|last|previous|next|first)\s*$|"
     r"(?:at least|minimum|must be|over)\s*$(?=.*age)|(?<![a-z])age\s*$")
@@ -2510,7 +2525,12 @@ def _required_years(blob: str, *, preferred_fallback: bool = True) -> Optional[i
                 # A window, not a requirement: "within the past 5 years".
                 if _YEARS_WINDOW_BEFORE.search(head):
                     continue
-                in_field = not (_YEARS_CONTEXT.search(tail[:60]) or "experience" in head)
+                technical_minimum = (
+                    tail.startswith(")") and _TECH_DURATION.search(head)
+                    and re.match(r"\d+\s*\+", m.group(0))
+                    and not re.search(r"degree|coursework|stud(?:y|ies)|bachelor|master", sentence[:m.start()])
+                )
+                in_field = not (technical_minimum or _YEARS_CONTEXT.search(tail[:60]) or "experience" in head)
                 if in_field and not (tail.lstrip().startswith("in ") and _YEARS_IN_FIELD_HEAD.search(head)):
                     continue
                 # "...a plus and a minimum of 5 years": the cue touching the

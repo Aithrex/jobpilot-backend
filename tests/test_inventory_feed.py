@@ -515,3 +515,15 @@ def test_other_surfaces_stay_us_only_and_untagged(db):
     result = feed.build_feed("career-pages", _payload())
     assert all("geo_us" not in j for j in result["jobs"])
     assert not any("Bengaluru" in j["location"] for j in result["jobs"])
+
+
+def test_stored_unknown_uses_stated_requirements_before_displaying_hints(db):
+    _seed(1, tenant="legacy")
+    doc = inv.get_posting("career-pages", "legacy:Senior-0")
+    doc.update(seniority="unknown", title_raw="Software Engineer",
+               requirements={"required_years": 3, "jd": {"level_hint": {"level": "senior"}}})
+    row = feed._row_from_posting(doc, tz_offset=0)
+    assert row["seniority"] == "mid"
+    assert not row.get("level_estimate")
+    doc["requirements"] = {"job_level": "entry"}
+    assert feed._row_from_posting(doc, tz_offset=0)["seniority"] == "entry"

@@ -79,8 +79,12 @@ def resolve(preference: Any, years: Any, *, early_career: bool = False) -> Dict[
         # junior - they told us what they are looking for).
         if resume_view and (not pref_band or _beside(resume_view, views)):
             views.add(resume_view)
-        if n in _EDGE_YEARS and (not pref_band or resume_view in views):
-            views.add(_EDGE_YEARS[n])
+        # Compare to the original preference, not the band just added.
+        # Otherwise Junior + 4 years chains through Mid all the way to Senior.
+        next_view = _EDGE_YEARS.get(n)
+        if next_view and resume_view in views:
+            if not pref_band or _beside(next_view, {_VIEW_OF_BAND[pref_band]}):
+                views.add(next_view)
         if n == 0 and not pref_band:
             views.add("intern")
 
