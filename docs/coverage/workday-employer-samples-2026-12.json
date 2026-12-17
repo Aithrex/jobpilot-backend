@@ -1,0 +1,158 @@
+{
+  "sample_date": "2026-12-16",
+  "time_zone": "America/Phoenix",
+  "published_since": "2026-12-10",
+  "scope": "local public page sample",
+  "results": [
+    {
+      "tenant": "aksteel",
+      "index_complete": false,
+      "listed_urls": 4,
+      "sampled": 4,
+      "verified": [
+        "R13450",
+        "R14249",
+        "R14261"
+      ]
+    },
+    {
+      "tenant": "asml",
+      "index_complete": true,
+      "listed_urls": 899,
+      "sampled": 6,
+      "verified": [
+        "J-00348869",
+        "J-00353516",
+        "J-00354243",
+        "J-00355835",
+        "J-00357677",
+        "J-00359801"
+      ]
+    },
+    {
+      "tenant": "ccf",
+      "index_complete": false,
+      "listed_urls": 3,
+      "sampled": 3,
+      "verified": [
+        "361269"
+      ]
+    },
+    {
+      "tenant": "dxctechnology",
+      "index_complete": false,
+      "listed_urls": 3,
+      "sampled": 3,
+      "verified": [
+        "51596606",
+        "51596650",
+        "51596653"
+      ]
+    },
+    {
+      "tenant": "erickson",
+      "index_complete": true,
+      "listed_urls": 551,
+      "sampled": 6,
+      "verified": [
+        "R0107186",
+        "R0108333",
+        "R0108458",
+        "R0108463",
+        "R0108464",
+        "R0108467"
+      ]
+    },
+    {
+      "tenant": "huntington",
+      "index_complete": true,
+      "listed_urls": 746,
+      "sampled": 6,
+      "verified": [
+        "R0077867",
+        "R0078222",
+        "R0078350",
+        "R0078608",
+        "R0078639",
+        "R0078683"
+      ]
+    },
+    {
+      "tenant": "ineos",
+      "index_complete": true,
+      "listed_urls": 186,
+      "sampled": 6,
+      "verified": [
+        "REQ-3028",
+        "REQ-3091"
+      ]
+    },
+    {
+      "tenant": "parsons",
+      "index_complete": true,
+      "listed_urls": 1808,
+      "sampled": 5,
+      "verified": [
+        "R181782",
+        "R182511",
+        "R187304",
+        "R189416",
+        "R189544"
+      ]
+    },
+    {
+      "tenant": "regeneron",
+      "index_complete": false,
+      "listed_urls": 12,
+      "sampled": 6,
+      "verified": [
+        "R52921",
+        "R52954",
+        "R53373",
+        "R53804",
+        "R53805",
+        "R53878"
+      ]
+    },
+    {
+      "tenant": "remitly",
+      "index_complete": false,
+      "listed_urls": 6,
+      "sampled": 6,
+      "verified": [
+        "R_107001",
+        "R_107255",
+        "R_107283"
+      ]
+    },
+    {
+      "tenant": "snapchat",
+      "index_complete": true,
+      "listed_urls": 191,
+      "sampled": 10,
+      "verified": [
+        "R0047766",
+        "R0047767",
+        "R0047769",
+        "R0047776",
+        "R0047779",
+        "R0047780",
+        "R0047786",
+        "R0047792",
+        "R0047806"
+      ]
+    },
+    {
+      "tenant": "vanguard",
+      "index_complete": false,
+      "listed_urls": 4,
+      "sampled": 4,
+      "verified": [
+        "180032",
+        "183649",
+        "184397",
+        "184522"
+      ]
+    }
+  ]
+}

@@ -5,6 +5,7 @@ on any URL it was not told about, which is how "never fetches Workday" and
 "never leaves the member's host" are proven.
 """
 import json
+from uuid import uuid4
 
 import pytest
 
@@ -66,7 +67,7 @@ def setup(n_jobs=3, pages=None, sitemap=None, robots=ROBOTS, extra=None, cache=N
     ep = Endpoint(vendor="job_sitemap", tenant="exampletenant", host=HOST,
                   display_name="Example", extra=extra if extra is not None else {"requisition_ids": True})
     ctx = FetchContext(get_json=None, get_text=get_text,
-                       options={"page_cache": cache if cache is not None else js._DictCache("t-%d" % id(asked))})
+                       options={"page_cache": cache if cache is not None else js._DictCache(uuid4().hex)})
     return ep, ctx, asked, urls
 
 
@@ -190,7 +191,14 @@ def test_generated_own_sites_are_career_pages_seeds():
     from services.workday_own_site_catalog import WORKDAY_OWN_SITES
     members = w._load_seed_members(w.SOURCE_CAREER)
     sitemap = [m for m in members if m.get("vendor") == "job_sitemap"]
-    assert len(sitemap) == len(WORKDAY_OWN_SITES) > 0
+    assert WORKDAY_OWN_SITES
+    assert {m["host"] for m in sitemap} == {r["host"] for r in WORKDAY_OWN_SITES} | {
+        "careers.snap.com", "huntington-careers.com", "www.asml.com",
+        "jobs.parsons.com", "www.ericksonseniorlivingcareers.com", "careers.ineos.com",
+        "www.vanguardjobs.com", "careers.remitly.com", "jobs.clevelandclinic.org",
+        "careers.clevelandcliffs.com", "careers.dxc.com",
+        "careers.regeneron.com",
+    }
     for row in WORKDAY_OWN_SITES:
         assert row["extra"].get("requisition_ids") is True
         assert "myworkday" not in row["host"]

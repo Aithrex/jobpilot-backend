@@ -239,6 +239,7 @@ def make_fetchers(
     retries: int = 2,
     retry_base: float = 0.4,
     requests_module: Any = None,
+    follow_redirects: bool = True,
     on_challenge: Optional[Callable[[str, str, Optional[int]], None]] = None,
 ) -> Tuple[Any, Any, Any]:
     """Build `(get_json, get_text, post_json)` bound to one run.
@@ -304,6 +305,8 @@ def make_fetchers(
             pass
         return CrawlPolicy()
 
+    redirect_options = {} if follow_redirects else {"allow_redirects": False}
+
     def _request(method: str, url: str, *, params=None, json_body=None,
                  form_body=None, timeout: float = 8.0, vendor: str = "",
                  extra_headers: Optional[Dict[str, str]] = None,
@@ -355,10 +358,10 @@ def make_fetchers(
                 if method == "POST":
                     resp = req.post(url, params=params, json=json_body,
                                     data=form_body, headers=headers,
-                                    timeout=eff_timeout)
+                                    timeout=eff_timeout, **redirect_options)
                 else:
                     resp = req.get(url, params=params, headers=headers,
-                                   timeout=eff_timeout)
+                                   timeout=eff_timeout, **redirect_options)
             except Exception as exc:
                 session.note_failure(key)
                 logger.debug("ats http: %s %s network %s", method, key,
@@ -369,6 +372,8 @@ def make_fetchers(
 
             if resp is not None:
                 status = resp.status_code
+                if not follow_redirects and 300 <= status < 400:
+                    return status, None
                 # Challenge detection reads the BODY as well as the status: iCIMS
                 # serves its wall with a 405, and a bare 405 is otherwise a
                 # legitimate "wrong method" that must not trigger a cooldown.

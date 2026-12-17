@@ -687,6 +687,48 @@ def _load_career_members() -> List[Dict[str, Any]]:
 # reports that as a configuration gap rather than pretending the employer has no
 # openings. A seed here would be a member that can only ever return zero.
 _SEED_ENDPOINTS: Tuple[Dict[str, Any], ...] = (
+    # Snap publishes a complete list on /jobs. Its sitemap links redirect to /404.
+    {"vendor": "job_sitemap", "tenant": "snapchat", "host": "careers.snap.com",
+     "display_name": "Snap Inc.", "industry": "tech", "extra": {"requisition_ids": True}},
+    # Employer-owned boards with custom paths or identifiers. See
+    # docs/coverage/workday-employer-recovery-2026-12.md for sample evidence.
+    {"vendor": "job_sitemap", "tenant": "huntington", "host": "huntington-careers.com",
+     "display_name": "Huntington National Bank", "industry": "banking",
+     "extra": {"requisition_ids": True, "job_path": r"^/search/jobdetails/[^/]+/[^/]+/?$",
+               "sitemaps": ["https://huntington-careers.com/jobs-site.xml"]}},
+    {"vendor": "job_sitemap", "tenant": "asml", "host": "www.asml.com",
+     "display_name": "ASML", "industry": "tech",
+     "extra": {"requisition_ids": True, "job_path": r"^/en/careers/find-your-job/[^/]+-j\d+/?$",
+               "sitemaps": ["https://www.asml.com/en/job_posting-sitemap.xml"]}},
+    {"vendor": "job_sitemap", "tenant": "parsons", "host": "jobs.parsons.com",
+     "display_name": "Parsons", "industry": "consulting",
+     "extra": {"requisition_ids": True, "job_path": r"^/jobs/[^/]+-r-\d+(?:-|$)"}},
+    {"vendor": "job_sitemap", "tenant": "erickson", "host": "www.ericksonseniorlivingcareers.com",
+     "display_name": "Erickson Senior Living", "industry": "healthtech",
+     "extra": {"requisition_ids": True, "job_path": r"^/job/\d+/[^/]+/?$",
+               "sitemaps": ["https://www.ericksonseniorlivingcareers.com/sitemap.xml"]}},
+    {"vendor": "job_sitemap", "tenant": "ineos", "host": "careers.ineos.com",
+     "display_name": "INEOS", "industry": "energy",
+     "extra": {"requisition_ids": True, "job_path": r"^/jobs/\d+/details$"}},
+    # Jobs linked on a single page. These reads are always partial.
+    {"vendor": "job_sitemap", "tenant": "regeneron", "host": "careers.regeneron.com",
+     "display_name": "Regeneron", "industry": "pharma",
+     "extra": {"requisition_ids": True, "featured_board": "regeneron.wd1.myworkdayjobs.com/en-US/Careers"}},
+    {"vendor": "job_sitemap", "tenant": "vanguard", "host": "www.vanguardjobs.com",
+     "display_name": "Vanguard", "industry": "banking",
+     "extra": {"requisition_ids": True, "featured_board": "vanguard.wd5.myworkdayjobs.com/vanguard_external"}},
+    {"vendor": "job_sitemap", "tenant": "remitly", "host": "careers.remitly.com",
+     "display_name": "Remitly", "industry": "fintech",
+     "extra": {"requisition_ids": True, "featured_board": "remitly.wd5.myworkdayjobs.com/Remitly_Careers"}},
+    {"vendor": "job_sitemap", "tenant": "ccf", "host": "jobs.clevelandclinic.org",
+     "display_name": "Cleveland Clinic", "industry": "healthtech",
+     "extra": {"requisition_ids": True, "featured_board": "ccf.wd1.myworkdayjobs.com/ClevelandClinicCareers"}},
+    {"vendor": "job_sitemap", "tenant": "aksteel", "host": "careers.clevelandcliffs.com",
+     "display_name": "Cleveland-Cliffs", "industry": "manufacturing_automotive",
+     "extra": {"requisition_ids": True, "featured_board": "aksteel.wd1.myworkdayjobs.com/careers"}},
+    {"vendor": "job_sitemap", "tenant": "dxctechnology", "host": "careers.dxc.com",
+     "display_name": "DXC Technology", "industry": "tech",
+     "extra": {"requisition_ids": True, "featured_board": "dxctechnology.wd1.myworkdayjobs.com/DXCJobs"}},
     # BEGIN board research 2026-11
     {'vendor': 'oracle_orc',
      'tenant': 'fa-ewmy-saasfaprod1',
@@ -1354,6 +1396,13 @@ def _member_key_for(vendor: str, tenant: str, site: str = "") -> str:
     if site:
         base = f"{base}-{site}"
     return _slug(base, 140)
+
+
+# These hand-verified career sites use final URLs. Never follow a handoff
+# to Workday or a different board. Generated sitemap seeds retain their policy.
+_DIRECT_CAREER_HOSTS = frozenset(
+    row["host"] for row in _SEED_ENDPOINTS if row["vendor"] == "job_sitemap"
+)
 
 
 def _endpoint_member(vendor: str, *, tenant: str, site: str = "", host: str = "",
@@ -2989,7 +3038,8 @@ def _provider_fetch_context(member: Dict[str, Any], *, cutoff: datetime,
     get_json, get_text, post_json = (
         _recording(fn) for fn in make_fetchers(
             session if session is not None else PacedSession(),
-            guard=guard, deadline=member_deadline, stop=stop))
+            guard=guard, deadline=member_deadline, stop=stop,
+            follow_redirects=member.get("host") not in _DIRECT_CAREER_HOSTS))
     cutoff_iso = cutoff.astimezone(timezone.utc).isoformat() if cutoff else None
     return FetchContext(
         get_json=get_json, get_text=get_text, post_json=post_json,
