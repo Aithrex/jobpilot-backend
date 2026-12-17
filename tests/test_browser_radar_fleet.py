@@ -15,7 +15,6 @@ Everything runs on mongomock through the shared fixtures.
 """
 import json
 import threading
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -118,7 +117,8 @@ def _board(tenant, postings=(), search_text="", site="External"):
 
 
 def _batch(boards, reads=None):
-    body = {"batch_id": f"batch-{time.monotonic_ns()}",
+    # Consecutive batches can share a clock tick on Windows.
+    body = {"batch_id": f"batch-{uuid.uuid4().hex}",
             "client": {"name": "applypilot", "version": "0.5.0"},
             "observed_at": NOW.isoformat(), "boards": list(boards)}
     if reads is not None:
@@ -396,7 +396,10 @@ class TestClaims:
         usage = db[radar.USAGE].find_one({"_id": {"$regex": r"\|c\|"}})
         assert usage["claims"] == 5                      # refusals cost nothing
         assert len(_claim(B, 3)["tasks"]) == 3           # per account
-        tomorrow = (NOW + timedelta(days=1)).replace(hour=0, minute=5)
+        # A 23:20 start leaves today's leases active at 00:05. Check after
+        # both the UTC quota reset and expiry of the boards claimed above.
+        tomorrow = max((NOW + timedelta(days=1)).replace(hour=0, minute=5),
+                       NOW + timedelta(minutes=fleet.LEASE_MINUTES + 1))
         assert len(_claim(A, 3, tomorrow)["tasks"]) == 3  # A's own leases lapsed
 
     def test_allowance_not_used_is_handed_back(self, db):

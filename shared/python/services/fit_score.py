@@ -56,7 +56,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from services import jd_field_model, jd_profile
+from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
@@ -1949,6 +1949,25 @@ _YEARS_TO_LEVEL: Sequence[Tuple[int, str]] = (
 
 def level_from_signals(title: Any, *, description: Any = "",
                        required_years: Any = None, employer: Any = None) -> Optional[str]:
+    """The same level used by inventory normalization and full extraction."""
+    return _read_level(title, description, required_years, employer).level
+
+
+def _read_level(title, description, required_years, employer=None):
+    primary = _primary_level(title, description=description, required_years=required_years,
+                             employer=employer)
+    if primary or not description:
+        return jd_level_evidence.Evidence(primary)
+    body = _norm(description)
+    # An explicit conflict is not a missing statement.
+    if (len({_FIELD_BANDS.get(v, v) for v in _LEVEL_FIELD.findall(body)}) > 1
+            or _EARLY_CAREER_ROLE_JD.search(body[:4000]) or _ENTRY_LEVEL_FIELD.search(body)):
+        return jd_level_evidence.Evidence()
+    return jd_level_evidence.read(_norm(title), body)
+
+
+def _primary_level(title: Any, *, description: Any = "",
+                   required_years: Any = None, employer: Any = None) -> Optional[str]:
     """The band, resolved from every signal available, or None.
 
     Title first, because a stated level is the employer's own answer. Then the
@@ -2704,6 +2723,9 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
     required_years = _required_years(combined)
     strict_years = _required_years(combined, preferred_fallback=False)
     required_years, strict_years = _checked_years(jd_text, combined, required_years, strict_years)
+    reading = _read_level(title_blob, blob, required_years)
+    if reading.minimum is not None and reading.minimum == int(reading.minimum):
+        required_years = strict_years = int(reading.minimum)
     clearance_required = bool(_CLEARANCE_JD.search(combined))
     # The ONE reading of this JD. The two flags below are derived from it so
     # that the scorer, the feed and tailoring cannot disagree about a posting.
@@ -2712,6 +2734,8 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
                                 else required_years,
                                 clearance_required=clearance_required,
                                 find_skills=find_skills, raw_text=jd_text)
+    if reading.minimum is not None:
+        jd["experience"].update(min_years=reading.minimum, max_years=reading.maximum)
 
     return {
         "content_hash": content_hash(jd_text, title),
@@ -2733,8 +2757,7 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         # inference - it is the posting's own requirement restated in the
         # vocabulary the feed filters on, and it is why `job_level` is now
         # answerable for postings whose title carries no marker (most of them).
-        "job_level": level_from_signals(title_blob, description=blob,
-                                        required_years=required_years),
+        "job_level": reading.level,
         "industries": sorted(_industries(combined)),
         "work_mode": _checked_work_mode(jd_text, combined),
         "licenses": licenses,
