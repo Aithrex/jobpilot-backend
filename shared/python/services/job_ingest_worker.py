@@ -3165,7 +3165,13 @@ def _list_via_provider(member: Dict[str, Any], *, cutoff: datetime,
     try:
         for job in provider.list_jobs(endpoint, ctx):
             if ctx.should_stop():
-                break
+                # job_sitemap finishes fetching before it yields its first row.
+                # A member timeout can otherwise discard every page we just
+                # read. Drain only buffered results within the shard budget.
+                if (vendor != "job_sitemap" or time.monotonic() >= deadline
+                        or (stop is not None and stop.is_set())):
+                    break
+                ctx.listing_truncated = True
             row = _raw_job_to_listing(member, job, cutoff=cutoff)
             if row is not None:
                 rows.append(row)
