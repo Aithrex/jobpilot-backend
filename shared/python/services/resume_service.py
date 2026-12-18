@@ -1639,6 +1639,11 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
     """Execute the appropriate pipeline step and store the result in MongoDB."""
     svc = get_resume_service()
     try:
+        if job_type == "share_job":
+            from services import job_share
+            svc.complete_job(job_id, job_share.process(payload["user_email"], payload["url"]))
+            return
+
         if job_type == "gmail_sync":
             # Gmail sync can scan dozens of messages and run an LLM classifier
             # per match — easily blows past API Gateway's 29s. Done async so the

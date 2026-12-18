@@ -44,7 +44,7 @@ CATCH_UP_SECONDS = 600
 # radar_coverage brings the Browser Radar board ledger in line with the Workday
 # registry and stores one coverage snapshot (browser_radar_fleet.run_coverage).
 EVERY = {"digest_hourly": 60, "learning_due": 10, "board_refresh": 10,
-         "logo_refresh": 15, "gmail_sync": 30, "radar_coverage": 30}
+         "logo_refresh": 15, "gmail_sync": 30, "radar_coverage": 30, "shared_job_check": 15}
 DAILY = {
     "bandit_nightly": (3, 0),
     "trend_aggregate": (4, 0),

@@ -1206,6 +1206,8 @@ INDEX_SPECS = [
      {"name": "radar_staged_state"}),
     ("browser_radar_staged_postings", [("host", ASCENDING)],
      {"name": "radar_staged_host"}),
+    ("browser_radar_staged_postings", [("kind", ASCENDING), ("check_after", ASCENDING)],
+     {"name": "radar_share_due"}),
 
 ]
 

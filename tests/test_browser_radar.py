@@ -12,7 +12,7 @@ own browser is not. These tests pin the server half of the contract
   never closes anything,
   and is idempotent and rate limited.
 """
-import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -80,7 +80,7 @@ def _detail(posting, body=BODY_HTML, start=None):
 def _batch(postings, *, tenant="acme", details=(), batch_id=None, site="External",
            wd_host="wd5", domain="myworkdayjobs.com", extra_boards=()):
     return {
-        "batch_id": batch_id or f"batch-{time.monotonic_ns()}",
+        "batch_id": batch_id or f"batch-{uuid.uuid4().hex}",
         "client": {"name": "applypilot", "version": "0.4.0"},
         "observed_at": NOW.isoformat(),
         "boards": [{"tenant": tenant, "wd_host": wd_host, "site": site, "domain": domain,

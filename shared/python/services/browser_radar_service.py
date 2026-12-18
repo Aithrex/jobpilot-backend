@@ -267,6 +267,7 @@ INDEX_SPECS = (
     (STAGED, [("expire_at", 1)], _TTL),
     (STAGED, [("state", 1)], {"name": "radar_staged_state"}),
     (STAGED, [("host", 1)], {"name": "radar_staged_host"}),
+    (STAGED, [("kind", 1), ("check_after", 1)], {"name": "radar_share_due"}),
 )
 
 
@@ -1034,7 +1035,7 @@ def _process(db, email: str, batch: Dict[str, Any], *, mode: str,
 def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
                 now: datetime, counts: Dict[str, Any],
                 written: List[Dict[str, str]], fresh_cutoff: datetime,
-                email: str, admit_age: bool = True) -> Dict[str, str]:
+                email: str, admit_age: bool = True, verified_listing: bool = False) -> Dict[str, str]:
     """The ONE guarded write for everything a browser reports.
 
     A Radar batch and a single posting (`radar-3`) both end here, so both get
@@ -1070,7 +1071,9 @@ def _write_rows(db, src: str, entries: List[Dict[str, Any]], *, mode: str,
     # has reported the same (`browser_radar_trust`). None = trusted.
     from services import browser_radar_trust as trust
     agreed: Optional[set] = None
-    if not trust.trusted(email):
+    # Only job_share passes this internal flag, with rows fetched by list_member
+    # directly from the registry board. Never accept it from a browser payload.
+    if not verified_listing and not trust.trusted(email):
         keys: List[str] = []
         for sjid in order:
             held = existing_by_id.get(sjid)

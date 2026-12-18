@@ -990,6 +990,29 @@ def _radar_sized_body(limit, message):
     return request.get_json(silent=True), None
 
 
+@jobs_bp.route("/share", methods=["POST"])
+@jwt_required()
+def share_job():
+    """Queue one public posting for verification. No application data is accepted."""
+    from services import browser_radar_posting as posting, browser_radar_service as radar, job_share
+    from services.resume_service import get_resume_service, ResumeService
+
+    data, refused = _radar_sized_body(posting.MAX_LOOKUP_BYTES, "The link is too long.")
+    if refused:
+        return refused
+    email = get_jwt_identity()
+    try:
+        payload = job_share.prepare(email, data)
+        job_id = get_resume_service().create_job("share_job", payload, user_email=email)
+        ResumeService.invoke_async(job_id, "share_job", payload)
+        return jsonify({"job_id": job_id}), 202
+    except radar.RadarError as exc:
+        return _radar_refusal(exc)
+    except Exception as exc:
+        logger.error("Could not queue shared job (%s)", type(exc).__name__)
+        return jsonify({"error": "Could not check the posting. Please retry."}), 503
+
+
 @jobs_bp.route("/browser-radar/posting/lookup", methods=["POST"])
 @jwt_required()
 def browser_radar_posting_lookup():
