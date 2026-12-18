@@ -1329,6 +1329,7 @@ def upsert_posting(
     *,
     run_id: Optional[str] = None,
     now: Optional[datetime] = None,
+    muse_delivery: bool = False,
 ) -> Dict[str, Any]:
     """Idempotent upsert keyed on (source, source_job_id) - the ONE stable
     identity for a posting.
@@ -1399,6 +1400,10 @@ def upsert_posting(
             }
 
     mutable = {k: v for k, v in doc.items() if k not in _IDENTITY_FIELDS}
+    # Set provenance atomically so a crash cannot leave a Muse-supplied body
+    # eligible for an outbound probe. Never accept this flag from a payload.
+    if muse_delivery and doc["source"] == "workday":
+        mutable["origin"] = "muse"
     # A write that knows no date must not erase one we know (ADR-001 says an
     # unknown date is never INVENTED; it must not be invented as "unknown"
     # either). Undated: the date fields are set on insert only.
@@ -2966,6 +2971,8 @@ def find_for_liveness_probe(
         "source": _safe_key(source, 60),
         # No URL, nothing to probe - and never let a missing field look dead.
         "canonical_url": {"$nin": [None, ""]},
+        # Muse supplies Workday observations. Never probe these links here.
+        "origin": {"$ne": "muse"},
     }
     if first_seen_before is not None:
         cutoff = _safe_dt(first_seen_before)
