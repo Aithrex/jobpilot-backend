@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextvars import copy_context
 from typing import Any, Dict, List, Tuple
 
 from utils.llm_safety import guarded_system, wrap_untrusted
@@ -176,7 +177,7 @@ def _call_verifier_with_timeout(
         ]
         results: List[Dict[str, Any]] = []
         for chunk in chunks:
-            future = executor.submit(_call_verifier, fact_sheet, chunk)
+            future = executor.submit(copy_context().run, _call_verifier, fact_sheet, chunk)
             results.extend(future.result(timeout=timeout_seconds))
         return results
     finally:

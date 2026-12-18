@@ -38,6 +38,7 @@ RETENTION_DAYS = 400
 MAX_BACKLOG = 500
 
 _job: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("llm_job", default=None)
+_caller = contextvars.ContextVar("llm_caller", default=None)
 
 # Frames that are LLM plumbing rather than the feature asking for the call.
 _PLUMBING = (
@@ -69,8 +70,19 @@ def current_job() -> str:
     return _job.get() or "-"
 
 
+def call_as(caller, fn):
+    """Retain the calling feature when the provider runs on another thread."""
+    token = _caller.set(caller)
+    try:
+        return fn()
+    finally:
+        _caller.reset(token)
+
+
 def current_caller() -> str:
     """`module.function` of the first frame outside the LLM plumbing."""
+    if _caller.get():
+        return _caller.get()
     frame = sys._getframe(1)
     while frame is not None:
         path = frame.f_code.co_filename.replace("\\", "/")
