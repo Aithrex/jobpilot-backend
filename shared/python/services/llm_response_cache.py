@@ -13,8 +13,8 @@ JSON is stored, so the deterministic post-processing (keyword normalisation,
 sanitising, `jd_profile`) still runs fresh on every hit.
 
 Use it ONLY where the prompt holds no user data: a cached answer is served to
-anyone who sends the same prompt. JD text qualifies (it is the posting, PII
-redacted before it reaches the prompt).
+anyone who sends the same prompt. The quality rollout requires server-resolved
+posting provenance, as even redacted user-pasted JDs can contain private text.
 
 Never raises; a database error is a miss. Off under pytest unless
 `LLM_RESPONSE_CACHE=on`; `LLM_RESPONSE_CACHE=off` disables it anywhere.
@@ -113,12 +113,18 @@ def put(key: str, name: str, model: str, value: Dict[str, Any], db=None) -> None
 def cached_json(name: str, model: str, key_parts: Dict[str, Any],
                 call: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
     """Return the cached answer for this exact request, else `call()` and store it."""
-    if not enabled():
+    if name not in {"jd_analysis", "jd_requirements"} or not enabled():
         return call()
+    from services import llm_usage, tailor_quality
+    if tailor_quality.enabled():
+        # Only guest matching resolves the posting entirely server-side.
+        # A client-provided source_job_id does not prove a JD is public.
+        if llm_usage.current_job() != "guest_tailor":
+            return call()
+        key_parts = dict(key_parts, public_policy=tailor_quality.REVISION)
     key = cache_key(name, model=model, **key_parts)
     hit = get(key)
     if hit is not None:
-        from services import llm_usage
         llm_usage.record(model=model, cache_hit=True)
         logger.info("llm_response_cache: hit name=%s", name)
         return hit

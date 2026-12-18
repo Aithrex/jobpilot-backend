@@ -324,7 +324,7 @@ class ResumeService:
         lifetime = (timedelta(hours=FEED_RESULT_TTL_HOURS)
                     if row.get("job_type") in _SHORT_LIVED_JOB_TYPES
                     else timedelta(days=7))
-        self.resume_jobs.update_one(
+        completed = self.resume_jobs.update_one(
             {"job_id": job_id},
             {
                 "$set": {
@@ -336,6 +336,8 @@ class ResumeService:
                 "$unset": {"payload": ""},
             },
         )
+        if getattr(completed, 'matched_count', 0):
+            _llm_usage.mark_completed()
         if entry_id:
             try:
                 from services import quota_ledger_service
@@ -713,8 +715,9 @@ def _project_policy(
     GitHub", and generating them reads as filler. The page budget goes to their
     real experience instead (the experience-first path already handles this).
     """
+    from services import tailor_quality
     from services.tailoring_policy import enabled
-    if enabled():
+    if enabled() or tailor_quality.enabled():
         return {"allow": False, "evidence_only": True, "github_evidence": [],
                 "reason": "evidence-led selection uses existing confirmed projects"}
     from services.project_generator import project_generation_policy
@@ -771,6 +774,7 @@ def _finalize_tailored_result(
     preserve_project_names: set | None = None,
     allow_project_generation: bool = True,
     guest_id: str = "",
+    preserve_edits: bool = False,
 ) -> Dict[str, Any]:
     """Shared post-tailor pipeline for tailor / regenerate / extract_and_tailor.
 
@@ -823,6 +827,8 @@ def _finalize_tailored_result(
         _attach_screener(svc, result, structured, jd_analysis, fact_store)
         return result
     result_contact = result.get("contact", {})
+    from services import tailor_quality
+    quality_enabled = tailor_quality.enabled()
     if result_contact.get("name"):
         from services.resume_parser import ResumeParser as _RP
         result_contact["name"] = _RP._normalize_name(
@@ -836,7 +842,7 @@ def _finalize_tailored_result(
     result = svc.augmenter.augment(
         result, structured, jd_analysis,
         preserve_project_names=preserve_project_names,
-        allow_project_generation=allow_project_generation,
+        allow_project_generation=allow_project_generation and not quality_enabled,
     )
     _consume_projects_diagnostic(result)
 
@@ -859,13 +865,17 @@ def _finalize_tailored_result(
     # Last text change before verification, so the sidecar describes it.
     result = _finalize_punctuation(result)
 
-    if job_id:
-        svc.update_job_progress(job_id, "verifying", 80)
-    result["verification"] = _attach_verification(
-        result, structured, jd_analysis, user_email, fact_store=fact_store
-    )
+    def verify_final():
+        result["verification"] = _attach_verification(
+            result, structured, jd_analysis, user_email, fact_store=fact_store
+        )
 
     if job_id:
+        svc.update_job_progress(job_id, "verifying", 80)
+    if not quality_enabled:
+        verify_final()
+
+    if job_id and not quality_enabled:
         svc.update_job_progress(job_id, "finalizing", 95)
     # One explicit final revision for preview + export (relevance-aware).
     # Assessment/Recheck paths return earlier and never reach this mutation.
@@ -884,6 +894,15 @@ def _finalize_tailored_result(
         )
     except Exception as exc:
         logger.warning("content_selection failed; keeping unselected resume: %s", exc)
+    if quality_enabled and not preserve_edits:
+        try:
+            result = tailor_quality.finalize_selected(result, jd_analysis, getattr(svc, "renderer", None))
+        except Exception:
+            logger.warning("Optional presentation check failed, keeping selected draft")
+    if quality_enabled:
+        verify_final()
+        if job_id:
+            svc.update_job_progress(job_id, "finalizing", 95)
     _attach_ats_keyword_audit(result, jd_analysis)
     _attach_screener(svc, result, structured, jd_analysis, fact_store)
     return result
@@ -917,7 +936,7 @@ def _attach_screener(
     Advisory sidecar: never edits content and never fails the job.
     """
     try:
-        from services import screener_sim
+        from services import screener_sim, tailor_quality
         if screener_sim.mode() == "off" or not isinstance(result, dict):
             return
         extra: list = []
@@ -929,6 +948,7 @@ def _attach_screener(
             source=structured if isinstance(structured, dict) else None,
             renderer=getattr(svc, "renderer", None),
             extra_grounding=extra,
+            **({"use_llm": False} if tailor_quality.enabled() else {}),
         )
     except Exception as exc:
         logger.warning("screener sidecar failed (fails open): %s", exc)
@@ -2191,6 +2211,7 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
             gen_policy = _project_policy(structured, None, payload["jd_analysis"])
             result = _finalize_tailored_result(
                 svc, job_id, result, structured, payload["jd_analysis"], user_email,
+                preserve_edits=True,
                 allow_project_generation=(
                     gen_policy["allow"] and not gen_policy["evidence_only"]
                 ),

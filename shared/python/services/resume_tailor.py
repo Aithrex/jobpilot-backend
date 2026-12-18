@@ -30,6 +30,7 @@ from schemas.resume_schemas import (
     flatten_skills,
     build_resume_text,
 )
+from services import tailor_quality
 from services.integrity_guard import IntegrityGuard
 from services.jd_profile import prompt_view
 from utils.llm_safety import redact_pii_for_model, wrap_untrusted, guarded_system, prompt_json
@@ -155,6 +156,30 @@ def strip_sidecar_keys(resume: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in resume.items() if k not in SIDECAR_KEYS}
 
 
+def _resume_json(resume: Dict[str, Any]) -> str:
+    """Omit contacts (restored in code), duplicate skill layout, and diagnostic sidecars."""
+    return prompt_json({
+        key: resume[key] for key in TAILORED_RESUME_SCHEMA
+        if key in resume and key not in {"contact", "skills_layout"}
+    })
+
+
+def _writer_system() -> str:
+    from services import prompt_rules
+
+    return prompt_rules.writer_system() if tailor_quality.enabled() else _TAILOR_SYSTEM
+
+
+def _revision_data(original: str, current: str, job: str, **notes: str) -> str:
+    from services.prompt_rules import data_block
+
+    blocks = [data_block("job_description_analysis", job), data_block("original_resume", original)]
+    if original != current:
+        blocks.append(data_block("current_resume", current))
+    blocks.extend(data_block(label, data) for label, data in notes.items() if data)
+    return "\n".join(blocks)
+
+
 class ResumeTailor:
     _guard = IntegrityGuard()
 
@@ -209,7 +234,8 @@ class ResumeTailor:
         )
 
         jd_json = prompt_json(prompt_view(jd_analysis))
-        resume_json = prompt_json(structured_resume)
+        resume_json = (_resume_json(structured_resume) if tailor_quality.enabled()
+                       else prompt_json(structured_resume))
 
         # --- Keyword strategy (deterministic gap analysis, pre-AI) ---
         gap = KeywordGapEngine().analyze(structured_resume, jd_analysis)
@@ -225,11 +251,12 @@ class ResumeTailor:
 
         # --- Confirmed enrichment facts (LinkedIn/GitHub, user-verified) ---
         enrichment_block = ""
+        confirmed = ""
         if fact_store:
             from services.profile_facts import enrichment_context
             from utils.llm_safety import redact_pii_for_model
             confirmed = enrichment_context(fact_store)
-            if confirmed:
+            if confirmed and not tailor_quality.enabled():
                 enrichment_block = (
                     "================================================================\n"
                     "CONFIRMED CANDIDATE FACTS (user-verified from LinkedIn/GitHub)\n"
@@ -254,7 +281,7 @@ class ResumeTailor:
         # fact_store. It is a STYLE signal, not a fact source: the integrity/
         # claim guards still gate the output, so it can never launder a claim.
         past_edits_block = ""
-        if past_edits and past_edits.strip():
+        if past_edits and past_edits.strip() and not tailor_quality.enabled():
             from utils.llm_safety import redact_pii_for_model
             past_edits_block = (
                 "================================================================\n"
@@ -271,6 +298,11 @@ class ResumeTailor:
                 + "\n\n"
             )
 
+        if tailor_quality.enabled():
+            # Instructions for these inputs are in the stable system prefix.
+            enrichment_block = confirmed
+            past_edits_block = past_edits or ""
+
         # Smart truncation preserves all sections
         resume_payload = self._smart_truncate(resume_json)
 
@@ -280,6 +312,22 @@ class ResumeTailor:
         target_role = (jd_analysis.get("job_title") or "").strip()
 
         def _finalize(t: Dict[str, Any]) -> Dict[str, Any]:
+            if tailor_quality.enabled():
+                # Only the caller can set editorial locks, never model output.
+                t.pop("tailoring_preferences", None)
+                from services.resume_format import preferences_of
+                edits = dict(preferences_of(structured_resume))
+                if isinstance(preferences, dict):
+                    edits.update(preferences)
+                for key in ("omit_summary", "summary_locked"):
+                    if edits.get(key) is True:
+                        t.setdefault("tailoring_preferences", {})[key] = True
+                for key in ("locked_fact_ids", "locked_skills", "omitted_fact_ids",
+                            "omitted_bullet_texts", "omitted_section_ids", "omitted_sections"):
+                    if isinstance(edits.get(key), list):
+                        t.setdefault("tailoring_preferences", {})[key] = list(edits[key])
+                if edits.get("summary_locked") is True:
+                    t["summary"] = structured_resume.get("summary", "")
             t = apply_preferences(t, format_prefs)
             t = self._restore_contact(t, structured_resume)
             headings = self._build_skill_headings(structured_resume, jd_analysis)
@@ -346,7 +394,7 @@ class ResumeTailor:
             max_tokens=_TAILOR_MAX_TOKENS,
             temperature=0.4,
             model=CLAUDE_PRO,
-            system=_TAILOR_SYSTEM,
+            system=_writer_system(),
         )
         # Type coercion remains to fill defaults for entirely missing sections
         validated = validate_and_coerce(result, TAILORED_RESUME_SCHEMA)
@@ -404,7 +452,7 @@ class ResumeTailor:
             max_tokens=_TAILOR_MAX_TOKENS,
             temperature=0.3,
             model=CLAUDE_PRO,
-            system=_TAILOR_SYSTEM,
+            system=_writer_system(),
         )
         retry_validated = validate_and_coerce(retry_result, TAILORED_RESUME_SCHEMA)
         self._assert_core_sections_present(structured_resume, retry_validated)
@@ -446,7 +494,7 @@ class ResumeTailor:
         bypasses the fabrication floor. At most one regeneration (single-shot,
         like the correction retry).
         """
-        if not QUALITY_REFLECTION_GATE:
+        if tailor_quality.enabled() or not QUALITY_REFLECTION_GATE:
             return finalize_fn(draft)
         try:
             verdict = self._judge_quality(draft, structured_resume, jd_analysis)
@@ -468,7 +516,7 @@ class ResumeTailor:
                 max_tokens=_TAILOR_MAX_TOKENS,
                 temperature=0.3,
                 model=CLAUDE_PRO,
-                system=_TAILOR_SYSTEM,
+                system=_writer_system(),
             )
             revalidated = validate_and_coerce(result, TAILORED_RESUME_SCHEMA)
             self._assert_core_sections_present(structured_resume, revalidated)
@@ -514,8 +562,12 @@ class ResumeTailor:
         """
         from services.claude_client import claude_json, CLAUDE_FLASH
 
-        draft_json = prompt_json(strip_sidecar_keys(draft))[:9000]
+        draft_json = (_resume_json(draft) if tailor_quality.enabled()
+                      else prompt_json(strip_sidecar_keys(draft)))[:9000]
         jd_json = prompt_json(prompt_view(jd_analysis))[:2500]
+        if tailor_quality.enabled():
+            draft_json = redact_pii_for_model(draft_json)
+            jd_json = redact_pii_for_model(jd_json)
         system = guarded_system(
             "You are a rigorous resume-quality judge. Score the tailored resume "
             "on each dimension 0-100. The resume JSON and job analysis are "
@@ -562,6 +614,14 @@ class ResumeTailor:
         draft_json = prompt_json(strip_sidecar_keys(draft))
         original_json = prompt_json(structured_resume)
         jd_json = prompt_json(prompt_view(jd_analysis))
+        if tailor_quality.enabled():
+            return _revision_data(
+                _resume_json(structured_resume), _resume_json(draft), jd_json,
+                review=prompt_json({
+                    "dimensions": verdict.get("weakest_dimensions", []),
+                    "critique": (verdict.get("critique") or "")[:1200],
+                }),
+            )
         weak = ", ".join(verdict.get("weakest_dimensions") or []) or "overall quality"
         critique = (verdict.get("critique") or "").strip()[:1200]
 
@@ -622,38 +682,47 @@ class ResumeTailor:
         # Sidecar/diagnostic keys (verification verdicts, keyword audits,
         # match gaps) must never leak into the regeneration prompt — they
         # describe the resume, they aren't part of it.
-        current_json = prompt_json(strip_sidecar_keys(current_tailored))
-        original_json = prompt_json(structured_resume)
+        if tailor_quality.enabled():
+            current_json = _resume_json(current_tailored)
+            original_json = _resume_json(structured_resume)
+        else:
+            current_json = prompt_json(strip_sidecar_keys(current_tailored))
+            original_json = prompt_json(structured_resume)
         jd_json = prompt_json(prompt_view(jd_analysis))
 
         # Smart truncation
         current_payload = self._smart_truncate(current_json)
         original_payload = self._smart_truncate(original_json)
 
-        prompt = (
-            "You are a professional resume writer. The user has already received a tailored "
-            "resume but wants specific changes. Apply their feedback while maintaining all "
-            "existing quality and ATS optimization.\n\n"
-            "USER'S FEEDBACK (apply these changes):\n"
-            + wrap_untrusted("user_feedback", redact_pii_for_model(user_feedback)) + "\n\n"
-            + "RULES:\n"
-            "1. Apply the user's requested changes faithfully.\n"
-            "2. Keep all other content that the user did NOT ask to change.\n"
-            "3. IMMUTABLE FIELDS — copy these EXACTLY from the ORIGINAL resume:\n"
-            "   - contact.name, contact.email, contact.phone, contact.linkedin, contact.github\n"
-            "   - Each experience entry's: company, title, location, dates\n"
-            "   - Each education entry's: institution, degree, location, dates, gpa\n"
-            "4. NEVER fabricate experience, companies, metrics, or skills not in the original.\n"
-            "5. certifications: COPY the certifications array EXACTLY from the ORIGINAL resume.\n"
-            "   Do NOT add, remove, modify, or reorder any entries. The system enforces this.\n"
-            "6. Every field must be a non-null string or array — never null.\n"
-            "7. Return the COMPLETE resume JSON — not just the changed parts.\n"
-            + prompt_rules.bullet_floor_rules() + "\n\n"
-            + "=== CURRENT TAILORED RESUME ===\n" + wrap_untrusted("current_resume", current_payload) + "\n\n"
-            + "=== ORIGINAL RESUME (source of truth) ===\n" + wrap_untrusted("original_resume", original_payload) + "\n\n"
-            + "=== JOB DESCRIPTION ANALYSIS ===\n" + wrap_untrusted("job_description_analysis", jd_json) + "\n\n"
-            + "Return the full regenerated resume as a JSON object with the same structure."
-        )
+        if tailor_quality.enabled():
+            prompt = _revision_data(
+                original_payload, current_payload, jd_json, user_feedback=user_feedback,
+            )
+        else:
+            prompt = (
+                "You are a professional resume writer. The user has already received a tailored "
+                "resume but wants specific changes. Apply their feedback while maintaining all "
+                "existing quality and ATS optimization.\n\n"
+                "USER'S FEEDBACK (apply these changes):\n"
+                + wrap_untrusted("user_feedback", redact_pii_for_model(user_feedback)) + "\n\n"
+                + "RULES:\n"
+                "1. Apply the user's requested changes faithfully.\n"
+                "2. Keep all other content that the user did NOT ask to change.\n"
+                "3. IMMUTABLE FIELDS — copy these EXACTLY from the ORIGINAL resume:\n"
+                "   - contact.name, contact.email, contact.phone, contact.linkedin, contact.github\n"
+                "   - Each experience entry's: company, title, location, dates\n"
+                "   - Each education entry's: institution, degree, location, dates, gpa\n"
+                "4. NEVER fabricate experience, companies, metrics, or skills not in the original.\n"
+                "5. certifications: COPY the certifications array EXACTLY from the ORIGINAL resume.\n"
+                "   Do NOT add, remove, modify, or reorder any entries. The system enforces this.\n"
+                "6. Every field must be a non-null string or array — never null.\n"
+                "7. Return the COMPLETE resume JSON — not just the changed parts.\n"
+                + prompt_rules.bullet_floor_rules() + "\n\n"
+                + "=== CURRENT TAILORED RESUME ===\n" + wrap_untrusted("current_resume", current_payload) + "\n\n"
+                + "=== ORIGINAL RESUME (source of truth) ===\n" + wrap_untrusted("original_resume", original_payload) + "\n\n"
+                + "=== JOB DESCRIPTION ANALYSIS ===\n" + wrap_untrusted("job_description_analysis", jd_json) + "\n\n"
+                + "Return the full regenerated resume as a JSON object with the same structure."
+            )
 
         # See main tailor call above for the rationale on omitting schema=.
         result = claude_json(
@@ -661,7 +730,7 @@ class ResumeTailor:
             max_tokens=_TAILOR_MAX_TOKENS,
             temperature=0.4,
             model=CLAUDE_PRO,
-            system=_TAILOR_SYSTEM,
+            system=_writer_system(),
         )
         validated = validate_and_coerce(result, TAILORED_RESUME_SCHEMA)
         self._assert_core_sections_present(structured_resume, validated)
@@ -677,6 +746,10 @@ class ResumeTailor:
         # Keep the user's format choices (length, spacing, accent, order):
         # the model output carries none, and allocation below reads them.
         current_prefs = (current_tailored or {}).get("tailoring_preferences")
+        if tailor_quality.enabled():
+            corrected.pop("tailoring_preferences", None)
+            if isinstance(current_prefs, dict) and current_prefs.get("summary_locked"):
+                corrected["summary"] = current_tailored.get("summary", "")
         if isinstance(current_prefs, dict) and current_prefs:
             corrected["tailoring_preferences"] = dict(current_prefs)
 
@@ -997,7 +1070,8 @@ class ResumeTailor:
             tailored, structured_resume, jd_analysis, gap,
             user_feedback=user_feedback,
         )
-        self._assert_summary_preserved(structured_resume, tailored)
+        if not summary_tailor.summary_is_fixed(tailored):
+            self._assert_summary_preserved(structured_resume, tailored)
         return tailored
 
     @staticmethod
@@ -1762,7 +1836,8 @@ class ResumeTailor:
             "heading whose existing members are the same kind of thing. An API "
             "or SDK is a platform, not a framework and not a concept.\n"
             "- Use one of these headings, copied exactly: "
-            + " | ".join(allowed)
+            + (wrap_untrusted("allowed_headings", prompt_json(allowed)) if tailor_quality.enabled()
+               else " | ".join(allowed))
             + "\n- Only if at least "
             + str(cls._NEW_HEADING_MIN_ITEMS)
             + " of the terms clearly belong together under a heading this "
@@ -2128,6 +2203,19 @@ class ResumeTailor:
         seniority). Cross-ecosystem jumps, fake companies, and seniority
         inflation remain forbidden.
         """
+        if tailor_quality.enabled():
+            from services.prompt_rules import data_block
+
+            fields = (
+                ("job_description_analysis", jd_json),
+                ("keyword_context", keyword_context),
+                ("role_context", role_context),
+                ("original_resume", resume_payload),
+                ("confirmed_profile_facts", enrichment_context),
+                ("candidate_past_edits", past_edits_context),
+            )
+            return "\n".join(data_block(k, v) for k, v in fields if v)
+
         banned_phrases_str = ", ".join(f"'{p}'" for p in BANNED_PHRASES)
 
         return (
@@ -2690,6 +2778,12 @@ class ResumeTailor:
         report,
     ) -> str:
         """Build a targeted correction prompt listing specific violations."""
+        if tailor_quality.enabled():
+            return _revision_data(
+                _resume_json(original), _resume_json(corrected),
+                prompt_json(prompt_view(jd_analysis)),
+                invalid_experience=prompt_json(report.hallucinated_experience),
+            )
         violations = []
         for entry in report.hallucinated_experience:
             violations.append(
@@ -2779,6 +2873,11 @@ class ResumeTailor:
         the model optimizes for the honest 75-80% band instead of chasing
         100% keyword mirroring (which reads as stuffed to recruiters).
         """
+        if tailor_quality.enabled():
+            return prompt_json({
+                key: gap.get(key) or [] for key in
+                ("required_matched", "required_missing", "matched_keywords", "missing_keywords")
+            })
         coverage = gap.get("coverage_percentage", 0)
         matched = gap.get("matched_keywords", []) or []
         req_matched = gap.get("required_matched", []) or []
@@ -2867,6 +2966,8 @@ class ResumeTailor:
         if any(jd_lower in t or t in jd_lower for t in candidate_lower):
             return ""
 
+        if tailor_quality.enabled():
+            return prompt_json({"recent_titles": candidate_titles[:3], "target": jd_title})
         return (
             "CROSS-ROLE ALIGNMENT (IMPORTANT — the candidate's background differs from the target role):\n"
             f"Candidate's recent titles: {', '.join(candidate_titles[:3])}\n"

@@ -20,7 +20,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from services import prompt_rules
+from services import prompt_rules, tailor_quality
 from services.tailoring_policy import enabled as evidence_policy_enabled
 from services.impact_engine import METRIC_PATTERN
 from utils.keyword_normalizer import (
@@ -308,6 +308,21 @@ class ValidationResult:
 # Public API
 # ------------------------------------------------------------------
 
+def _short_summary() -> bool:
+    return tailor_quality.enabled() and not evidence_policy_enabled()
+
+
+def _writer_revision() -> str:
+    return tailor_quality.REVISION if _short_summary() else WRITER_REVISION
+
+
+def summary_is_fixed(tailored: Dict[str, Any]) -> bool:
+    from services.resume_format import preferences_of
+
+    prefs = preferences_of(tailored)
+    return _short_summary() and bool(prefs.get("omit_summary") or prefs.get("summary_locked"))
+
+
 def write_summary(
     tailored: Dict[str, Any],
     structured_resume: Dict[str, Any],
@@ -321,6 +336,10 @@ def write_summary(
     summary on generation error, gate failure, or an unexpected exception.
     Always attaches a non-sensitive ``summary_write`` sidecar.
     """
+    if summary_is_fixed(tailored):
+        if tailored["tailoring_preferences"].get("omit_summary"):
+            tailored["summary"] = ""
+        return tailored
     base = (structured_resume.get("summary") or "").strip()
     brief: Optional[SummaryBrief] = None
     attempts = 0
@@ -334,7 +353,7 @@ def write_summary(
         logger.info(
             "SummaryBrief: revision=%s role=%s rationale=%s jd=%s cand=%s "
             "support=%.4f terms=%s caps=%s include_s3=%s",
-            WRITER_REVISION,
+            _writer_revision(),
             brief.role_family,
             brief.role_rationale,
             brief.jd_family_key,
@@ -403,7 +422,7 @@ def write_summary(
         )
         logger.info(
             "Summary writer: shipped %s summary (revision=%s attempts=%s).",
-            source, WRITER_REVISION, attempts,
+            source, _writer_revision(), attempts,
         )
         return tailored
     except Exception as e:
@@ -428,7 +447,7 @@ def refresh_summary_if_stale(
     Never forces a change merely to make the text different.
     """
     from services.tailoring_pipeline import is_result
-    if is_result(tailored):
+    if is_result(tailored) or summary_is_fixed(tailored):
         return tailored  # The new pipeline owns semantic revisions and checks.
     try:
         if gap is None:
@@ -1161,6 +1180,22 @@ def _known_terms_in(text: str) -> List[str]:
 # Generation
 # ------------------------------------------------------------------
 
+def _short_summary_system() -> str:
+    low, high = prompt_rules.SHORT_SUMMARY_WORDS
+    return guarded_system(
+        f"Write a resume summary of {low}-{high} words in exactly two sentences. "
+        "Name the role family in the first eight words and show a concrete area of work. "
+        "In sentence two show one differentiating contribution or documented result. "
+        "Support every sentence with the supplied evidence bullets. Use relevant job terms "
+        "only where those bullets back them. Prefer one or two specific tools over a list. "
+        "Respect forbidden terms, ownership and qualifiers. Omit years if years_phrase is empty. "
+        "Never invent numbers, titles, seniority or results. No adjective opener or objective. "
+        "Use feedback for style only. Correct any reported validation issues. "
+        + prompt_rules.VOICE_RULE + " " + prompt_rules.TERMINAL_PUNCTUATION_RULE
+        + ' Return only JSON of the form {"summary":"plain text"}.'
+    )
+
+
 def _generate(
     brief: SummaryBrief,
     user_feedback: Optional[str] = None,
@@ -1176,7 +1211,7 @@ def _generate(
             max_tokens=1024,
             temperature=0.3,
             model=CLAUDE_PRO,
-            system=_SYSTEM,
+            system=_short_summary_system() if _short_summary() else _SYSTEM,
         )
         new_summary = result.get("summary") if isinstance(result, dict) else ""
         if isinstance(new_summary, str) and new_summary.strip().startswith("{"):
@@ -1199,6 +1234,16 @@ def _build_generation_prompt(
     user_feedback: Optional[str] = None,
     failure_reasons: Optional[List[str]] = None,
 ) -> str:
+    if _short_summary():
+        from utils.llm_safety import prompt_json
+
+        fields = ("role_family", "years_phrase", "bridge_clause", "evidence", "selected_terms",
+                  "forbidden", "prioritized_capabilities", "target_title", "domain_qualifier")
+        data = {key: getattr(brief, key) for key in fields}
+        data["style_feedback"] = user_feedback or ""
+        data["validation_issues"] = failure_reasons or []
+        return prompt_rules.data_block("summary_brief", prompt_json(data))
+
     evidence = "\n".join(
         f"- [{addr}] {text}" if addr else f"- {text}"
         for addr, text in zip(
@@ -1343,7 +1388,7 @@ def _is_engineering_brief(brief: SummaryBrief) -> bool:
 
 def _tech_floor(brief: SummaryBrief) -> int:
     from services.tailoring_policy import enabled
-    if enabled():
+    if enabled() or _short_summary():
         return 0
     if not _is_engineering_brief(brief) or not brief.tech_budget:
         return 0
@@ -1365,24 +1410,15 @@ def _hard_gate_failures(
     low = text.lower()
     words = len(text.split())
 
-    if not (prompt_rules.SUMMARY_MIN_SENTENCES
-            <= len(sentences)
-            <= prompt_rules.SUMMARY_MAX_SENTENCES):
-        reasons.append(
-            f"shape: {len(sentences)} sentences "
-            f"(need {prompt_rules.SUMMARY_MIN_SENTENCES}-"
-            f"{prompt_rules.SUMMARY_MAX_SENTENCES})"
-        )
-    if words < prompt_rules.SUMMARY_MIN_WORDS:
-        reasons.append(
-            f"shape: {words} words (need {prompt_rules.SUMMARY_MIN_WORDS}-"
-            f"{prompt_rules.SUMMARY_MAX_WORDS})"
-        )
-    if words > prompt_rules.SUMMARY_MAX_WORDS:
-        reasons.append(
-            f"shape: {words} words (need {prompt_rules.SUMMARY_MIN_WORDS}-"
-            f"{prompt_rules.SUMMARY_MAX_WORDS})"
-        )
+    short = _short_summary()
+    minimum = prompt_rules.SUMMARY_MIN_SENTENCES
+    maximum = minimum if short else prompt_rules.SUMMARY_MAX_SENTENCES
+    if not minimum <= len(sentences) <= maximum:
+        reasons.append(f"shape: {len(sentences)} sentences (need {minimum}-{maximum})")
+    low_words, high_words = (prompt_rules.SHORT_SUMMARY_WORDS if short else
+                             (prompt_rules.SUMMARY_MIN_WORDS, prompt_rules.SUMMARY_MAX_WORDS))
+    if not low_words <= words <= high_words:
+        reasons.append(f"shape: {words} words (need {low_words}-{high_words})")
     if re.search(r"\bi\b", low):
         reasons.append("voice: contains 'I'")
     if any(p in f" {low} " for p in _THIRD_PERSON):
@@ -1606,7 +1642,7 @@ def _attach_summary_write(
     refreshed_after_augment: bool = False,
 ) -> None:
     tailored["summary_write"] = {
-        "writer_revision": WRITER_REVISION,
+        "writer_revision": _writer_revision(),
         "role_label": (brief.role_family if brief else ""),
         "jd_family_key": (brief.jd_family_key if brief else ""),
         "candidate_family_key": (brief.candidate_family_key if brief else ""),

@@ -135,7 +135,8 @@ class ResumeScorer:
         # The model review only guessed per-vendor "scanner" numbers and a few
         # suggestions; the ATS score below needs neither. Off unless asked for.
         ai = {}
-        if _ai_review_enabled():
+        from services import tailor_quality
+        if not tailor_quality.enabled() and _ai_review_enabled():
             try:
                 ai = self._ai_scores(tailored, jd_analysis, det_facts=det)
             except Exception as e:

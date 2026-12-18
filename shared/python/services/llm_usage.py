@@ -5,7 +5,7 @@ answered by re-running a feature by hand and reading `usage_metadata`. Every
 Gemini call now reports here from `GeminiProvider._generate_one`:
 
 * a log line, `llm_usage job=... caller=... model=... in=... out=...`;
-* one `$inc` into `llm_usage_daily`, keyed by UTC day, job, caller and model.
+* one `$inc` into `llm_usage_daily`, keyed by UTC day, job, caller, model and revision.
 
 `job` is the async job type (`tailor`, `cover_letter`, ...) when the call runs
 inside `resume_service._process_job`, else `-`. `caller` is the first frame
@@ -27,6 +27,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -39,6 +40,8 @@ MAX_BACKLOG = 500
 
 _job: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("llm_job", default=None)
 _caller = contextvars.ContextVar("llm_caller", default=None)
+_job_usage = contextvars.ContextVar("tailor_job_usage", default=None)
+_TAILOR_JOBS = {"tailor", "extract_and_tailor", "guest_tailor", "batch_tailor_item", "regenerate"}
 
 # Frames that are LLM plumbing rather than the feature asking for the call.
 _PLUMBING = (
@@ -54,14 +57,54 @@ _dropped = 0
 _indexed = False
 
 
+class _JobUsage:
+    """A copied context shares this counter with parallel stages. Never retain payloads."""
+
+    def __init__(self, payload):
+        from services import tailor_quality
+        self.revision = tailor_quality.REVISION if tailor_quality.enabled() else "baseline"
+        self.lock = threading.Lock()
+        queued = payload.get("_queued_at") if isinstance(payload, dict) else None
+        self.started = queued if isinstance(queued, (float, int)) else time.monotonic()
+        self.completed = False
+        self.uncached = self.retries = self.fallbacks = 0
+
+    def log(self):
+        # Model responses arriving after the job deadline still reach the
+        # per-call ledger, but are not part of the completion-time snapshot.
+        with self.lock:
+            logger.info(
+                "tailor_job job=%s revision=%s ok=%d ms=%d uncached=%d retries=%d fallbacks=%d",
+                current_job(), self.revision, self.completed,
+                max(0, round((time.monotonic() - self.started) * 1000)),
+                self.uncached, self.retries, self.fallbacks,
+            )
+
+
+def mark_completed() -> None:
+    """Called after the job result was saved. A failure can return normally."""
+    totals = _job_usage.get()
+    if totals is not None:
+        totals.completed = True
+
+
 def tag_job(fn):
     """Decorator for `_process_job(job_id, job_type, payload)`: tags its calls."""
     @functools.wraps(fn)
     def wrapped(job_id, job_type, *args, **kwargs):
+        payload = args[0] if args else kwargs.get("payload")
+        totals = _JobUsage(payload) if job_type in _TAILOR_JOBS else None
+        usage_token = _job_usage.set(totals)
         token = _job.set(str(job_type or "-"))
         try:
             return fn(job_id, job_type, *args, **kwargs)
         finally:
+            if totals is not None:
+                try:
+                    totals.log()
+                except Exception:
+                    logger.debug("llm_usage: job timing unavailable")
+            _job_usage.reset(usage_token)
             _job.reset(token)
     return wrapped
 
@@ -123,10 +166,16 @@ def usage_counts(usage: Any) -> Dict[str, int]:
 
 
 def record(*, model: str, usage: Any = None, seconds: float = 0.0, ok: bool = True,
-           cache_hit: bool = False) -> Optional[Dict[str, Any]]:
+           cache_hit: bool = False, retries: int = 0, fallback: bool = False) -> Optional[Dict[str, Any]]:
     """Log one call and queue its ledger row. Never raises."""
     try:
         counts = usage_counts(usage)
+        totals = _job_usage.get()
+        if totals is not None:
+            with totals.lock:
+                totals.uncached += max(0, counts["prompt_tokens"] - counts["cached_tokens"])
+                totals.retries += retries
+                totals.fallbacks += int(fallback)
         row = {
             "day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "job": current_job(),
@@ -135,14 +184,18 @@ def record(*, model: str, usage: Any = None, seconds: float = 0.0, ok: bool = Tr
             "ms": max(0, int(round(seconds * 1000))),
             "ok": bool(ok),
             "cache_hit": bool(cache_hit),
+            "revision": totals.revision if totals is not None else "-",
+            "retries": retries,
+            "fallback": fallback,
             **counts,
         }
         logger.info(
             "llm_usage job=%s caller=%s model=%s ok=%s cache_hit=%s in=%d out=%d "
-            "think=%d cached=%d ms=%d",
+            "think=%d cached=%d ms=%d revision=%s retries=%d fallback=%d",
             row["job"], row["caller"], row["model"], row["ok"], row["cache_hit"],
             counts["prompt_tokens"], counts["output_tokens"],
             counts["thinking_tokens"], counts["cached_tokens"], row["ms"],
+            row["revision"], retries, fallback,
         )
         if _ledger_enabled():
             _submit(row)
@@ -184,7 +237,9 @@ def _db():
 
 
 def _row_key(row: Dict[str, Any]) -> str:
-    return "|".join([row["day"], row["job"], row["caller"], row["model"]])
+    key = "|".join([row["day"], row["job"], row["caller"], row["model"]])
+    revision = row.get("revision", "-")
+    return key if revision == "-" else f"{key}|{revision}"
 
 
 def write_row(db, row: Dict[str, Any]) -> None:
@@ -205,12 +260,15 @@ def write_row(db, row: Dict[str, Any]) -> None:
             "$setOnInsert": {
                 "day": row["day"], "job": row["job"], "caller": row["caller"],
                 "model": row["model"],
+                "revision": row.get("revision", "-"),
                 "expire_at": day_start + timedelta(days=RETENTION_DAYS),
             },
             "$inc": {
                 "calls": 1,
                 "failed": 0 if row["ok"] else 1,
                 "cache_hits": 1 if row["cache_hit"] else 0,
+                "retries": row.get("retries", 0),
+                "fallbacks": int(row.get("fallback", False)),
                 "prompt_tokens": row["prompt_tokens"],
                 "output_tokens": row["output_tokens"],
                 "thinking_tokens": row["thinking_tokens"],
@@ -250,20 +308,22 @@ def _price(env: str, default: float) -> float:
 
 
 def usage_report(db, days: int = 7, by: str = "caller") -> List[Dict[str, Any]]:
-    """Totals per `job` or `caller` over the last `days` UTC days, costliest first."""
+    """Totals per job, caller or rollout revision over the last UTC days."""
     since = (datetime.now(timezone.utc) - timedelta(days=max(1, days) - 1)).strftime("%Y-%m-%d")
     price_in = _price("LLM_PRICE_IN_PER_M", 1.65)
     price_out = _price("LLM_PRICE_OUT_PER_M", 8.25)
     totals: Dict[str, Dict[str, Any]] = {}
     for doc in db[COLLECTION].find({"day": {"$gte": since}}):
         key = doc.get("job", "-") if by == "job" else f"{doc.get('job', '-')} / {doc.get('caller', '?')}"
+        if by == "revision":
+            key = f"{doc.get('revision', '-')} / {key} / {doc.get('model', '-')}"
         agg = totals.setdefault(key, {
             "key": key, "calls": 0, "failed": 0, "cache_hits": 0, "prompt_tokens": 0,
             "output_tokens": 0, "thinking_tokens": 0, "cached_tokens": 0,
-            "ms_total": 0, "ms_max": 0,
+            "ms_total": 0, "ms_max": 0, "retries": 0, "fallbacks": 0,
         })
         for field in ("calls", "failed", "cache_hits", "prompt_tokens", "output_tokens",
-                      "thinking_tokens", "cached_tokens", "ms_total"):
+                      "thinking_tokens", "cached_tokens", "ms_total", "retries", "fallbacks"):
             agg[field] += _int(doc.get(field))
         agg["ms_max"] = max(agg["ms_max"], _int(doc.get("ms_max")))
     rows = list(totals.values())

@@ -28,7 +28,7 @@ from services.impact_engine import METRIC_PATTERN, WEAK_VERB_PHRASES
 # Shared prompt-rule kernel (Part D) — every bullet-writing LLM call here
 # interpolates these so it cooperates with the guards instead of emitting tokens
 # the guard later strips/penalizes.
-from services import prompt_rules
+from services import prompt_rules, tailor_quality
 
 # Target fill thresholds
 _TARGET_FILL = 0.90
@@ -740,6 +740,13 @@ class ContentAugmenter:
             for p in expansion_plan:
                 p["additional_needed"] = max(1, round(p["additional_needed"] * scale))
 
+        # The legacy schema maps additions by company only. Avoid transferring
+        # claims between roles at the same employer.
+        if tailor_quality.enabled():
+            employers = [(e.get("company") or "").strip().casefold() for e in experience]
+            if "" in employers or len(set(employers)) < len(employers):
+                return tailored
+
         # Build the LLM prompt
         original_text = build_resume_text(original)[:2000]
         required_skills = ", ".join(jd_analysis.get("required_skills", [])[:10])
@@ -780,6 +787,13 @@ class ContentAugmenter:
             "]}\n"
         )
 
+        system = None
+        if tailor_quality.enabled():
+            system, prompt = prompt_rules.augmentation_request(
+                "expand", entries=expansion_plan, original=original.get("experience", []),
+                required=required_skills, keywords=keywords,
+            )
+
         EXPANSION_SCHEMA = {
             "expanded_experience": [{
                 "company": str,
@@ -790,7 +804,7 @@ class ContentAugmenter:
         try:
             result = claude_json(
                 prompt, max_tokens=12000, temperature=0.4,
-                model=CLAUDE_FLASH, schema=EXPANSION_SCHEMA,
+                model=CLAUDE_FLASH, schema=EXPANSION_SCHEMA, system=system,
             )
         except Exception as e:
             logger.error("ContentAugmenter: bullet expansion LLM call failed: %s", e)
@@ -812,6 +826,10 @@ class ContentAugmenter:
             for bullet in new_bullets[:p["additional_needed"]]:
                 bullet = str(bullet).strip()
                 if not bullet or bullet.lower() in existing_lower:
+                    continue
+                if tailor_quality.enabled() and re.search(r"\d", bullet):
+                    # Additional material may only be qualitative. Quantified
+                    # statements are handled by the source-aware main writer.
                     continue
                 if len(bullet) < 50:
                     continue
@@ -840,6 +858,11 @@ class ContentAugmenter:
     ) -> Dict[str, Any]:
         """Add realistic quantifiable metrics to bullets that lack them."""
         from services.claude_client import claude_json, CLAUDE_FLASH
+
+        # This legacy pass only accepts a new metric, but it sees no original
+        # source of numbers. Keep the primary writer's qualitative outcomes.
+        if tailor_quality.enabled():
+            return tailored
 
         # Collect bullets without metrics
         candidates = []
@@ -1170,12 +1193,18 @@ class ContentAugmenter:
             "Only include bullets you actually changed.\n"
         )
 
+        system = None
+        if tailor_quality.enabled():
+            system, prompt = prompt_rules.augmentation_request(
+                "density", terms=under_represented, bullets=bullets_text,
+            )
+
         KEYWORD_SCHEMA = {"modified_bullets": [{"index": int, "text": str}]}
 
         try:
             result = claude_json(
                 prompt, max_tokens=24000, temperature=0.3,
-                model=CLAUDE_FLASH, schema=KEYWORD_SCHEMA,
+                model=CLAUDE_FLASH, schema=KEYWORD_SCHEMA, system=system,
             )
         except Exception as e:
             logger.error("ContentAugmenter ATS keyword density: LLM call failed: %s", e)
@@ -1186,6 +1215,8 @@ class ContentAugmenter:
             new_text = item.get("text", "")
             if 0 <= idx < len(sample) and new_text and len(new_text) <= 250:
                 entry = sample[idx]
+                if tailor_quality.enabled() and re.findall(r"\d+", new_text) != re.findall(r"\d+", entry["text"]):
+                    continue
                 experience[entry["exp_idx"]]["bullets"][entry["bullet_idx"]] = new_text
 
         return tailored
@@ -1234,12 +1265,18 @@ class ContentAugmenter:
             "]}\n"
         )
 
+        system = None
+        if tailor_quality.enabled():
+            system, prompt = prompt_rules.augmentation_request(
+                "verbs", bullets=bullets_text,
+            )
+
         VERB_SCHEMA = {"fixed_bullets": [{"index": int, "text": str}]}
 
         try:
             result = claude_json(
                 prompt, max_tokens=12000, temperature=0.2,
-                model=CLAUDE_FLASH, schema=VERB_SCHEMA,
+                model=CLAUDE_FLASH, schema=VERB_SCHEMA, system=system,
             )
         except Exception as e:
             logger.error("ContentAugmenter ATS weak verbs: LLM call failed: %s", e)
@@ -1250,6 +1287,8 @@ class ContentAugmenter:
             new_text = item.get("text", "")
             if 0 <= idx < len(weak_bullets) and new_text:
                 wb = weak_bullets[idx]
+                if tailor_quality.enabled() and re.findall(r"\d+", new_text) != re.findall(r"\d+", wb["text"]):
+                    continue
                 tailored[wb["section"]][wb["entry_index"]]["bullets"][wb["bullet_index"]] = new_text
 
         return tailored
