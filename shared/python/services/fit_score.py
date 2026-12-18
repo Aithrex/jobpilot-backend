@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.11"
+FIT_SCORE_VERSION = "fit-v2.12"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -139,7 +139,7 @@ FIT_SCORE_VERSION = "fit-v2.11"
 # been a backspace. Stored JD profiles are re-read by EXTRACTOR_VERSION 14.
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
-     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11"})
+     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12"})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -552,6 +552,16 @@ SKILL_LEXICON: Dict[str, List[str]] = {
                            "project planning", "pmp"],
     "process improvement": ["process improvement", "continuous improvement",
                             "lean", "six sigma"],
+    "supplier quality": ["supplier quality", "supplier quality assurance"],
+    "ppap": ["ppap", "production part approval process"],
+    "apqp": ["apqp", "advanced product quality planning"],
+    "statistical process control": ["statistical process control", "spc"],
+    "process engineering": ["process engineering", "process engineer"],
+    "manufacturing engineering": ["manufacturing engineering", "manufacturing engineer"],
+    "chemical processing": ["chemical processing"],
+    "thin film coatings": ["thin film coatings", "thin-film coatings"],
+    "sem/eds": ["sem/eds", "sem-edx", "sem/edx", "sem-eds", "scanning electron microscopy"],
+    "gd&t": ["gd&t", "geometric dimensioning and tolerancing"],
     # --- design -----------------------------------------------------------
     "figma": ["figma", "sketch app"],
     "user research": ["user research", "usability testing", "user interviews"],
@@ -1149,6 +1159,7 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
     # while the nearest existing families would have been actively wrong
     # (a Mechanical Engineer is not construction, and not software).
     "hardware_engineering": [
+        "supplier development engineer", "supplier quality engineer",
         "mechanical engineer", "electrical engineer", "manufacturing engineer",
         "process engineer", "industrial engineer", "design engineer",
         "hardware engineer", "controls engineer", "structural engineer",
@@ -1932,8 +1943,12 @@ _LEVEL_FIELD = re.compile(
     r"[ \t]*:?[ \t]*(?:\n[ \t]*)?(junior|entry|mid|intermediate|senior|staff|principal)"
     r"(?:[- ]level)?[ \t]*$")
 _FIELD_BANDS = {"junior": "entry", "intermediate": "mid"}
-_INTERN_JD = re.compile(r"(internship|intern\s+program|co[ -]?op\s+(program|term)|"
-                        r"summer\s+internship|currently\s+enrolled)")
+_INTERN_JD = re.compile(r"\b(?:internship|intern\s+program|co[ -]?op\s+(?:program|term)|"
+                        r"summer\s+internship|currently\s+enrolled)\b")
+_PRIOR_INTERNSHIP = re.compile(
+    r"\b(?:including|includes?|prior|previous|past|completed|excluding|through|from)\s+"
+    r"(?:an? |any |paid |summer )?internships?\b|"
+    r"\binternships? (?:experience|counts?|included|accepted|preferred|qualifies|required)\b")
 
 # Years -> band, for a posting whose TITLE names no level. The bands match
 # `_LEVEL_YEARS` read backwards, so `level_from_signals` and `_score_experience`
@@ -2015,7 +2030,8 @@ def _primary_level(title: Any, *, description: Any = "",
     # EEO sections further down mention internships in general.
     hint_window = body[:4000]
     if hint_window:
-        if _INTERN_JD.search(hint_window) and (years is None or years <= 1):
+        if (years is None or years <= 1) and _INTERN_JD.search(
+                _PRIOR_INTERNSHIP.sub(" ", hint_window) if "internship" in hint_window else hint_window):
             return "intern"
         if _EARLY_CAREER_JD.search(hint_window) and (years is None or years <= 2):
             return "entry"
@@ -2306,6 +2322,11 @@ _STATE_RE = re.compile(r"(?<![A-Za-z])(a[klrz]|c[aot]|de|fl|ga|hi|i[adln]|k[sy]|
 # Requirement extraction
 # ---------------------------------------------------------------------------
 
+_INLINE_HEADING = re.compile(
+    r"\b((?:basic|minimum|required|preferred|desired) (?:qualifications|skills(?: and experience)?)"
+    r"|nice to have|additional requirements|itar requirements|responsibilities)\s*:")
+
+
 def _split_sections(blob: str) -> Tuple[str, str]:
     """(required_region, preferred_region).
 
@@ -2316,6 +2337,10 @@ def _split_sections(blob: str) -> Tuple[str, str]:
     required: List[str] = []
     preferred: List[str] = []
     mode = "required"
+    # Older Greenhouse bodies were stored as a single line. Only restore
+    # explicit colon-delimited headings, never a stray 'preferred' in prose.
+    if ":" in blob:
+        blob = _INLINE_HEADING.sub(r"\n\1:\n", blob)
     for line in blob.split("\n"):
         stripped = line.strip()
         if not stripped:
@@ -3468,7 +3493,8 @@ _LEGACY_SPECIALTIES: Dict[str, Tuple[Tuple[str, re.Pattern], ...]] = {
         ("civil", re.compile(r"(?<![a-z])(civil|structural|geotechnical)(?![a-z])")),
         ("chemical", re.compile(r"(?<![a-z])chemical(?![a-z])")),
         ("aerospace", re.compile(r"(?<![a-z])(aerospace|propulsion|avionics)(?![a-z])")),
-        ("manufacturing", re.compile(r"(?<![a-z])(manufacturing|industrial)(?![a-z])")),
+        ("manufacturing", re.compile(
+            r"(?<![a-z])(manufacturing|industrial|supplier development|supplier quality)(?![a-z])")),
         ("materials", re.compile(r"(?<![a-z])(materials|metallurg\w*)(?![a-z])")),
     ),
     "hr": (
@@ -4143,7 +4169,12 @@ def _hard_constraints(reqs: Dict[str, Any], prof: Dict[str, Any],
                                    "clearance. Your resume does not state whether "
                                    "you hold one.")})
 
-    if reqs.get("work_authorization_restricted"):
+    if export_review_required(reqs):
+        out.append({"type": "work_authorization", "status": "unknown",
+                    "hard_requirement": True,
+                    "detail": "Check the employer's export authorization requirements. "
+                              "The posting allows an authorization option."})
+    elif reqs.get("work_authorization_restricted"):
         if _WORKAUTH_RESUME_NEEDS.search(text):
             out.append({"type": "work_authorization", "status": "missing",
                         "hard_requirement": True,
@@ -4219,6 +4250,12 @@ _SPONSORSHIP_PASSTHROUGH = (
 )
 
 
+def export_review_required(reqs: Dict[str, Any]) -> bool:
+    jd = reqs.get("jd") or {}
+    return ((jd.get("authorization") or {}).get("requirement") == jd_profile.AUTH_EXPORT_REVIEW
+            and (jd.get("sponsorship") or {}).get("status") != jd_profile.SPONSORSHIP_NOT_OFFERED)
+
+
 def _employer_sponsorship(job: Dict[str, Any], reqs: Dict[str, Any]
                           ) -> Optional[Dict[str, Any]]:
     """The employer's PUBLIC H-1B disclosure history, or None.
@@ -4262,7 +4299,7 @@ def _employer_sponsorship(job: Dict[str, Any], reqs: Dict[str, Any]
     if "score" in raw:
         out["signal_score"] = raw["score"]
     out["posting_states_no_sponsorship"] = bool(
-        (reqs or {}).get("work_authorization_restricted"))
+        (reqs or {}).get("work_authorization_restricted") and not export_review_required(reqs or {}))
     out["affects_match_score"] = False
 
     # THE WINDOW MUST NOT BE OVERSTATED. The ingested USCIS rows cover ONE

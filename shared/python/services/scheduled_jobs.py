@@ -352,6 +352,9 @@ def dispatch_scheduled(name: str) -> Dict[str, Any]:
             # only, so a status moved only when the user remembered to press.
             from services import gmail_service
             return {"job": name, "result": gmail_service.sync_due(budget_seconds=600)}
+        if name == "muse_ingest":
+            from services import muse_webhook
+            return {"job": name, "result": muse_webhook.drain()}
         if name == "shared_job_check":
             from services import job_share
             return {"job": name, "result": job_share.retry_pending()}

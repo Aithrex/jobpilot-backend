@@ -2,7 +2,7 @@
 Jobs blueprint — Job search dashboard endpoints.
 
 Authentication is handled by the unified auth service (/api/auth/login).
-All endpoints require a valid JWT whose identity is the user's email.
+User endpoints require a JWT. The Muse webhook uses a dedicated machine credential.
 """
 import logging
 import re
@@ -988,6 +988,20 @@ def _radar_sized_body(limit, message):
     if (request.content_length or 0) > limit or len(raw) > limit:
         return None, (jsonify({"error": "invalid_request", "message": message}), 400)
     return request.get_json(silent=True), None
+
+
+@jobs_bp.route("/webhooks/muse", methods=["POST"])
+def muse_webhook():
+    """Machine-only webhook. Authenticate before parsing JSON."""
+    from services import muse_webhook as muse
+    try:
+        result, status = muse.receive(request)
+        return jsonify(result), status
+    except muse.Refusal as exc:
+        return jsonify(error=exc.code), exc.status
+    except Exception as exc:
+        logger.error("Muse delivery failed (%s)", type(exc).__name__)
+        return jsonify(error="temporarily_unavailable"), 503
 
 
 @jobs_bp.route("/share", methods=["POST"])

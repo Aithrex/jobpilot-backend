@@ -33,7 +33,7 @@ from services import jd_line_model, jd_skill_model
 from services.jd_skill_vocabulary import JD_SKILL_VOCABULARY
 
 # Bump when a reader changes what it returns. Stored blocks carry it as `v`.
-JD_PROFILE_VERSION = "jd-1.5.0"
+JD_PROFILE_VERSION = "jd-1.6.0"
 
 SPONSORSHIP_OFFERED = "offered"
 SPONSORSHIP_NOT_OFFERED = "not_offered"
@@ -43,6 +43,7 @@ NOT_STATED = "not_stated"
 AUTH_CITIZEN = "us_citizen"
 AUTH_CITIZEN_OR_PR = "us_citizen_or_permanent_resident"
 AUTH_AUTHORIZED = "authorized_to_work"
+AUTH_EXPORT_REVIEW = "export_authorization_review"
 
 DEGREE_NAMES = {0: NOT_STATED, 1: "high_school_or_associate", 2: "bachelor",
                 3: "master", 4: "doctorate"}
@@ -237,10 +238,19 @@ _AUTH_NOT_THIS_ROLE = re.compile(
 _AUTH_CLEARED_ROLES = re.compile(r"all positions with a (?:government |security )?clearance")
 
 
+_EXPORT_OPTION = re.compile(
+    r"\b(?:itar|export (?:control|regulations?))\b.{0,650}?"
+    r"\bor (?:be )?(?:eligible|able) to obtain (?:the )?(?:required |necessary )?"
+    r"(?:export )?authorizations?\b", re.S)
+
+
 def read_authorization(blob: str, clearance_required: bool = False) -> Dict[str, str]:
     """`{"requirement", "evidence"}`, strictest statement first."""
     if not blob:
         return {"requirement": NOT_STATED, "evidence": ""}
+    option = _EXPORT_OPTION.search(blob)
+    if option and not clearance_required:
+        return {"requirement": AUTH_EXPORT_REVIEW, "evidence": _evidence(option.group())}
     fallback = ""
     for sentence in _sentences(blob):
         # "Citizenship is required for all positions with a clearance" is boiler

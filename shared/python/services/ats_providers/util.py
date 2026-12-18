@@ -7,6 +7,7 @@ a cold start.
 """
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,13 @@ _BLOCK_RE = re.compile(r"</?(?:%s)\b[^>]*>" % "|".join(_BLOCK_TAGS),
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t\x0b\f\r]+")
 _NL_RE = re.compile(r"\n{3,}")
+
+
+def greenhouse_text(value: str) -> str:
+    """Decode escaped board HTML and preserve blocks even in mixed inline markup."""
+    raw = _SCRIPT_RE.sub(" ", html.unescape(value or ""))
+    text = _tidy(html.unescape(_TAG_RE.sub(" ", _BLOCK_RE.sub("\n", raw))))
+    return "\n".join(line for line in text.splitlines() if line)
 
 
 def html_to_text(value: Any) -> str:

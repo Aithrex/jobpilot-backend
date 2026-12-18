@@ -1490,11 +1490,16 @@ def _sponsorship_from_stored_requirements(rows: List[Dict[str, Any]]) -> None:
     US-person work. This is still a DEMOTION, never a filter — silence stays
     `unknown`, and nothing is removed.
     """
+    from services import fit_score
     for row in rows:
         reqs = row.get("_requirements") or {}
         if not isinstance(reqs, dict):
             continue
-        if reqs.get("work_authorization_restricted") or reqs.get("clearance_required"):
+        if fit_score.export_review_required(reqs) and not reqs.get("clearance_required"):
+            row.update(sponsorship="unknown", h1b_sponsor=False, sponsor_source="jd_requirements",
+                       sponsor_note="Check the posting's export authorization options. "
+                                    "They do not establish visa sponsorship.")
+        elif reqs.get("work_authorization_restricted") or reqs.get("clearance_required"):
             row["sponsorship"] = "refused"
             row["h1b_sponsor"] = False
             row["sponsor_source"] = "jd_requirements"

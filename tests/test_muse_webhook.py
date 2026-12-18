@@ -1,0 +1,318 @@
+"""HTTP through scheduled ingestion, with no network or real database."""
+import copy
+import hashlib
+import hmac
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from _vg_support import assert_in_memory, load_service_app
+from services import job_ingest_worker as worker, job_inventory_service as inventory, scheduled_jobs
+
+PATH = "/api/jobs/webhooks/muse"
+SECRET = "local-test-" + "a" * 32
+TOKEN = "a7" * 32
+URL = "https://acme.wd5.myworkdayjobs.com/External/job/Austin/Software-Engineer_JR1001"
+BODY = ("Build reliable distributed data pipelines for our engineering team in Austin.\n"
+        "Minimum qualifications\n3 years of Python experience.\nPreferred qualifications\nSQL and Docker.")
+
+
+@pytest.fixture(scope="module")
+def app():
+    return load_service_app("jobs")
+
+
+@pytest.fixture
+def db(mock_db, monkeypatch):
+    from services import muse_webhook
+    assert_in_memory(mock_db)
+    muse_webhook._events.cache_clear()
+    for name in ("muse_events", "job_postings", "posting_sightings"):
+        mock_db[name].delete_many({})
+    monkeypatch.setenv("MUSE_WEBHOOK_SECRET", SECRET)
+    monkeypatch.delenv("MUSE_WEBHOOK_AUTH", raising=False)
+    monkeypatch.delenv("MUSE_WEBHOOK_KEY_SHA256", raising=False)
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
+    members = [{"member_key": "acme", "source": "workday", "vendor": "workday",
+                "tenant": "acme", "wd_host": "wd5", "site": "External",
+                "display_name": "Acme Corp", "industry": "tech"}]
+    monkeypatch.setattr(worker, "registry_members", lambda s: members if s == "workday" else [])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Muse must supply the JD. Do not fetch the job.")
+
+    monkeypatch.setattr("requests.Session.request", forbidden)
+    monkeypatch.setattr(worker, "fetch_detail", forbidden)
+    monkeypatch.setattr(worker, "list_member", forbidden)
+    return mock_db
+
+
+@pytest.fixture
+def event():
+    return {"event": "job.found", "event_id": "evt_test_123", "idempotency_key": "acme:JR1001:found:v1",
+            "job": {"source": "workday", "url": URL, "req_id": "JR1001", "company": "Acme Corp",
+                    "posted_at": (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat(),
+                    "location": "Austin, TX", "title": "Software Engineer", "description": BODY}}
+
+
+def send(app, event, *, offset=0, sign=True, **override):
+    stamp = int(time.time()) + offset
+    event = dict(event, sent_at=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
+    body = json.dumps(event).encode()
+    headers = {"X-Timestamp": str(stamp), "X-Job-Event": event["event"],
+               "Idempotency-Key": event["idempotency_key"],
+               "X-Signature": "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()}
+    if not sign:
+        del headers["X-Signature"]
+    headers.update(override)
+    return app.test_client().post(PATH, data=body, headers=headers, content_type="application/json")
+
+
+def drain():
+    return scheduled_jobs.dispatch_scheduled("muse_ingest")["result"]
+
+
+def test_bearer_dry_run_and_delivery(app, db, event, monkeypatch):
+    monkeypatch.delenv("MUSE_WEBHOOK_SECRET")
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "dry_run")
+    auth = dict(sign=False, Authorization="Bearer " + TOKEN)
+    assert send(app, event, **auth).get_json() == {"status": "dry_run", "stored": False}
+    assert not db.muse_events.find_one()
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
+    assert send(app, event, **auth, offset=-600).status_code == 400
+    assert send(app, event, **auth, offset=600).status_code == 400
+    assert send(app, event, **auth, offset=-600, **{"X-Timestamp": str(int(time.time()))}).status_code == 400
+    assert send(app, event, **auth, **{"X-Timestamp": ""}).status_code == 400
+    assert send(app, dict(event, event="job.filed"), **auth).status_code == 400
+    assert send(app, event, **auth).status_code == 202
+    assert send(app, event, **auth).get_json()["status"] == "duplicate"
+    assert TOKEN not in str(db.muse_events.find_one())
+    assert drain()["created"] == 1
+    assert db.job_postings.find_one()["description_text"] == BODY
+
+
+def test_sender_error_precedence_and_failed_duplicate(app, db, event, monkeypatch):
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "off")
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    disabled = app.test_client().post(PATH)
+    assert disabled.status_code == 503
+    assert disabled.get_json() == {"status": "webhook_disabled"}
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
+    assert send(app, event, offset=-600, sign=False).status_code == 403
+    auth = dict(sign=False, Authorization="Bearer " + TOKEN)
+    bad = send(app, event, **auth, offset=-600, **{"X-Job-Event": "job.closed"})
+    assert bad.get_json()["error"] == "unsupported_event"
+    bad = send(app, event, **auth, offset=-600, **{"Idempotency-Key": "other"})
+    assert bad.get_json()["error"] == "key_mismatch"
+    assert send(app, event, **auth).status_code == 202
+    assert send(app, event, **auth).get_json() == {"status": "duplicate"}
+    db.muse_events.update_one({"_id": event["idempotency_key"]}, {"$set": {"state": "failed"}})
+    assert send(app, event, **auth).get_json() == {"status": "duplicate", "state": "failed"}
+    event["job"]["title"] = "Changed"
+    assert send(app, event, **auth).status_code == 409
+
+
+def test_auth_methods_are_exclusive_and_fail_closed(app, db, event, monkeypatch):
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    auth = "Bearer " + TOKEN
+    assert send(app, event, sign=False, Authorization=auth).status_code == 403
+    assert send(app, event, Authorization=auth).status_code == 403
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    assert send(app, event).status_code == 403
+    assert send(app, event, Authorization=auth).status_code == 403
+    for header in ("", "Basic " + TOKEN, "Bearer " + "1" * 64, auth + ", " + auth, TOKEN):
+        assert send(app, event, sign=False, Authorization=header).status_code == 403
+    for digest in ("", "bad", "z" * 64):
+        monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", digest)
+        assert send(app, event, sign=False, Authorization=auth).status_code == 503
+        assert drain()["disabled"]
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "unknown")
+    assert send(app, event).status_code == 503
+    assert not db.muse_events.find_one()
+
+
+def test_no_fetch_and_exactly_one_card(app, db, event):
+    assert send(app, event).status_code == 202
+    assert not db.job_postings.find_one()
+    assert send(app, event, offset=-4).status_code == 200
+    assert db.muse_events.count_documents({}) == 1
+    assert drain()["created"] == 1
+    doc = db.job_postings.find_one()
+    assert doc["status"] == "active" and doc["body_state"] == "full"
+    assert doc["source_job_id"] == "acme:JR1001" and doc["origin"] == "muse"
+    assert doc["canonical_url"] == URL and doc["description_text"] == BODY
+    assert "python" in doc["requirements"]["required_skills"]
+    assert "sql" in doc["requirements"]["preferred_skills"]
+    assert "job" not in db.muse_events.find_one()
+    assert send(app, event).status_code == 200
+    event.update(event_id="evt_second", idempotency_key="another-delivery")
+    event["job"]["url"] = URL.replace("/External", "/en-US/External") + "?utm_source=a#apply"
+    assert send(app, event).status_code == 202
+    drain()
+    assert db.job_postings.count_documents({}) == 1
+    assert db.job_postings.find_one()["job_id"] == doc["job_id"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("description", None), ("description", "link only"), ("description", "x" * 40001),
+    ("posted_at", None), ("posted_at", "2039-02-01"), ("url", URL + "/apply"),
+    ("url", "http://127.0.0.1/x"), ("url", URL + "?token=private"),
+    ("url", URL.replace("acme.", "other.")), ("source", "linkedin"),
+    ("req_id", "unrelated"), ("title", {"$gt": ""}), ("reason", "application details"),
+])
+def test_invalid_never_queued(app, db, event, key, value):
+    event["job"][key] = value
+    assert send(app, event).status_code == 400
+    assert not db.muse_events.find_one()
+
+
+def test_signature_replay_and_private_events(app, db, event, monkeypatch):
+    assert send(app, event, **{"X-Signature": "sha256=" + "0" * 64}).status_code == 403
+    assert send(app, event, offset=-600).status_code == 403
+    assert send(app, event, offset=-600, **{"X-Timestamp": str(int(time.time()))}).status_code == 403
+    assert send(app, event, offset=650).status_code == 403
+    assert send(app, event, **{"Idempotency-Key": "different"}).status_code == 400
+    for kind in ("job.queued", "job.rejected", "job.skipped", "job.filed", "job.closed"):
+        assert send(app, dict(event, event=kind)).status_code == 400
+    monkeypatch.delenv("MUSE_WEBHOOK_SECRET")
+    assert send(app, event).status_code == 503
+    assert not db.muse_events.find_one()
+
+
+def test_no_live_writes_by_default(app, db, event, monkeypatch):
+    monkeypatch.delenv("MUSE_WEBHOOK_MODE")
+    assert send(app, event).status_code == 503
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "dry_run")
+    assert send(app, event).get_json()["status"] == "dry_run"
+    assert not db.muse_events.find_one() and not db.job_postings.find_one()
+
+
+def test_conflict_and_recovery(app, db, event, monkeypatch):
+    assert send(app, event).status_code == 202
+    changed = copy.deepcopy(event)
+    changed["job"]["title"] = "Other job"
+    assert send(app, changed).status_code == 409
+    assert send(app, dict(event, idempotency_key="different-key")).status_code == 409
+    with monkeypatch.context() as ctx:
+        ctx.setattr(inventory, "upsert_posting", lambda *a, **kw: 1 / 0)
+        assert drain()["retry"] == 1
+    db.muse_events.update_one({}, {"$set": {"due_at": datetime.now(timezone.utc) - timedelta(minutes=5)}})
+    drain()
+    assert db.job_postings.count_documents({}) == 1
+
+
+def test_never_resurrect_confirmed_dead_posting(app, db, event):
+    send(app, event)
+    drain()
+    db.job_postings.update_one({}, {"$set": {"status": "closed", "closed_reason": "link-dead"}})
+    assert send(app, dict(event, event_id="evt_repost", idempotency_key="repost-123")).status_code == 202
+    drain()
+    assert db.job_postings.find_one()["status"] == "closed"
+
+
+def test_existing_crawler_id_and_description_win(app, db, event):
+    raw = worker._listing_row(worker.registry_members("workday")[0], "REQ-77",
+                              title="Software Engineer", url=URL, location="Austin, TX",
+                              posted_at=datetime.now(timezone.utc) - timedelta(days=1),
+                              description=BODY)
+    inventory.upsert_posting(dict(raw, body_state="full"))
+    event["job"]["description"] = BODY.replace("Python", "Java")
+    assert send(app, event).status_code == 202
+    assert drain()["already_listed"] == 1
+    assert db.job_postings.count_documents({}) == 1
+    doc = db.job_postings.find_one()
+    assert doc["source_job_id"] == "acme:REQ-77" and doc["description_text"] == BODY
+
+
+def test_distinct_requisitions_same_title(app, db, event):
+    assert send(app, event).status_code == 202
+    event.update(event_id="evt_next", idempotency_key="second-req")
+    event["job"].update(url=URL.replace("JR1001", "JR2002"), req_id="JR2002")
+    assert send(app, event).status_code == 202
+    assert drain()["created"] == 2
+    assert len(db.job_postings.distinct("job_id")) == 2
+
+
+def test_parse_recovery_uses_signed_text(app, db, event, monkeypatch):
+    assert send(app, event).status_code == 202
+    with monkeypatch.context() as ctx:
+        ctx.setattr(worker, "_persist_requirements", lambda *a, **kw: False)
+        assert drain()["retry"] == 1
+    monkeypatch.setattr(inventory, "stored_description", lambda *a: pytest.fail("use inbox JD"))
+    db.muse_events.update_one({}, {"$set": {"due_at": datetime.now(timezone.utc) - timedelta(minutes=5)}})
+    drain()
+    assert db.job_postings.find_one()["requirements"]["required_years"] == 3
+    assert db.job_postings.count_documents({}) == 1
+
+
+def test_already_expired_and_invalid_content(app, db, event):
+    event["job"]["posted_at"] = "2022-01-01"
+    assert send(app, event).status_code == 400
+    assert app.test_client().post(PATH, data="x" * 262145,
+                                  content_type="application/json").status_code == 413
+    assert app.test_client().post(PATH, data="x", content_type="text/plain").status_code == 415
+    assert db.muse_events.count_documents({}) == 0
+
+
+def test_database_outage_is_retryable(app, db, event, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("offline")
+    monkeypatch.setattr(type(db.muse_events), "insert_one", unavailable)
+    assert send(app, event).status_code == 503
+    assert db.muse_events.count_documents({}) == 0
+
+
+def test_relative_date_and_compensation(app, db, event):
+    observed = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=4)
+    event["job"].update(posted_at=None, posted_on="Posted 2 Days Ago", observed_at=observed.isoformat(),
+                        comp={"min": 106900, "max": 229400, "currency": "USD", "period": "year"})
+    assert send(app, event).status_code == 202
+    assert drain()["created"] == 1
+    doc = db.job_postings.find_one()
+    assert doc["posted_at"].replace(tzinfo=timezone.utc) == observed - timedelta(days=2)
+    assert doc["posted_at_confidence"] == inventory.CONFIDENCE_RELATIVE
+    assert doc["compensation"]["min"] == 106900
+    assert doc["compensation"]["max"] == 229400
+
+
+@pytest.mark.parametrize("field,value", [
+    ("description", "Verify you are human " * 10), ("description", "<html>" + BODY + "</html>"),
+    ("comp", {"min": "100", "currency": "USD"}), ("comp", {"currency": "USD", "min": float("nan")}),
+    ("posted_at", "2026-01-01not-a-date"), ("req_id", "JR1002"), ("fit_score", 100)])
+def test_reject_invalid_values(app, db, event, field, value):
+    event["job"][field] = value
+    assert send(app, event).status_code == 400
+    assert db.muse_events.count_documents({}) == 0
+
+
+def test_registered_site_named_apply_is_not_application_form(app, db, event, monkeypatch):
+    board = dict(worker.registry_members("workday")[0], site="apply")
+    monkeypatch.setattr(worker, "registry_members", lambda source: [board] if source == "workday" else [])
+    event["job"]["url"] = URL.replace("/External/", "/apply/")
+    assert send(app, event).status_code == 202
+    assert drain()["created"] == 1
+    assert db.job_postings.find_one()["canonical_url"] == event["job"]["url"]
+    event["job"]["url"] += "/apply"
+    assert send(app, event).status_code == 400
+
+
+def test_muse_postings_are_not_sent_to_outbound_probes(app, db, event):
+    assert send(app, event).status_code == 202
+    drain()
+    assert not inventory.find_for_liveness_probe("workday")
+    assert not inventory.find_owed_details("workday", ["acme"], now=datetime.now(timezone.utc), limit=10)
+
+
+def test_documented_sender_example(app, db, event):
+    spec = Path(__file__).parents[1] / "docs" / "specs" / "muse-webhook.md"
+    sample = json.loads(spec.read_text(encoding="utf-8").split("```json")[1].split("```")[0])
+    sample["job"]["posted_at"] = event["job"]["posted_at"]
+    assert send(app, sample).status_code == 202
+    assert drain()["created"] == 1
+    assert db.job_postings.find_one()["description_text"] == sample["job"]["description"]
+    assert send(app, sample).get_json()["status"] == "duplicate"
