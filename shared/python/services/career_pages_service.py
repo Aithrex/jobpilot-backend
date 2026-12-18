@@ -972,7 +972,8 @@ def _detail_one(job: Dict[str, Any]) -> bool:
                 timeout=DETAIL_TIMEOUT)
             if r.status_code != 200:
                 return False
-            job["description"] = _html_to_text((r.json() or {}).get("content") or "")[:5000]
+            from services.ats_providers.util import greenhouse_text
+            job["description"] = greenhouse_text((r.json() or {}).get("content") or "")[:5000]
             return bool(job["description"])
         if ats == "smartrecruiters":
             r = _SESSION.get(

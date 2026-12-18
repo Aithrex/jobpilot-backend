@@ -197,7 +197,8 @@ NORMALIZATION_VERSION = 4
 # every posting and the storage allowlist dropped it, so the card's
 # `level_estimate` was never shown. One more stored-body re-read fills it in.
 # v18: explicit level fields and parenthesized programming experience.
-EXTRACTOR_VERSION = 18
+# v19: physical engineering, prior internships, export rules and section boundaries.
+EXTRACTOR_VERSION = 19
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -2002,6 +2003,11 @@ def mark_requirements_parsed(
         stored["job_level"], doc.get("title_raw"), doc.get("employer_name"),
         stored["required_years"]), 20) or None
     job_level = stored["job_level"]
+    # Also repair old title classifications on a hash-guarded stored-body
+    # re-read. A body-only family still cannot replace a title classification.
+    if (body_family == "hardware_engineering" and doc.get("role_family") == "software_engineering"
+            and _fs.classify_role(doc.get("title_raw")) == body_family):
+        update["role_family"] = body_family
     if body_family or job_level:
         if body_family and doc and (doc.get("role_family") or "other") == "other" \
                 and not _technical_title_given_a_non_technical_family(

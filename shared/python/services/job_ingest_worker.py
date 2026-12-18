@@ -2720,11 +2720,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
     whenever it succeeds, which is what lets `_close_stale_in_shard` act on
     these members.
     """
-    # Imported HERE. The deep-run branch below used it without importing it
-    # (a18db94): every Greenhouse board raised NameError on every deep run, so
-    # for a day no aged early-career role was admitted from 686 of the 1,309
-    # career-page companies, and each run just logged 30-40 "errors".
-    from services.career_pages_service import _html_to_text
+    from services.ats_providers.util import greenhouse_text
 
     ats, slug = member["ats"], member["slug"]
     member["_listing_truncated"] = False
@@ -2750,7 +2746,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
                 url=job.get("absolute_url") or "", posted_at=posted_at,
                 location=((job.get("location") or {}).get("name")) or "",
                 compensation=_pay_of(job),
-                **({"description": _html_to_text(job.get("content") or "")[:15000]}
+                **({"description": greenhouse_text(job.get("content") or "")[:15000]}
                    if deep and job.get("content") else {})))
 
     elif ats == "lever":
@@ -3899,7 +3895,8 @@ def fetch_detail(row: Dict[str, Any], member: Dict[str, Any], *, policy: HostPol
         url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{raw_id}"
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline,
                              stop=stop, timeout=DETAIL_TIMEOUT)
-        return _html_to_text((data or {}).get("content") or "")[:15000] if isinstance(data, dict) else ""
+        from services.ats_providers.util import greenhouse_text
+        return greenhouse_text(data.get("content") or "")[:15000] if isinstance(data, dict) else ""
     if ats == "smartrecruiters":
         url = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{raw_id}"
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline,
