@@ -1285,6 +1285,13 @@ def normalize_posting(raw: Dict[str, Any]) -> Dict[str, Any]:
         doc["tech"] = {"tech_scope": "unknown",
                        "taxonomy_version": "error",
                        "classification_confidence": 0.0}
+    from services import posting_level_evidence
+    evidence = posting_level_evidence.read(doc, description_text)
+    if evidence and raw.get("seniority") in (None, "", SENIORITY_UNKNOWN):
+        doc["level_evidence"] = evidence
+        doc["seniority"] = evidence["level"]
+        if evidence["years"] is not None:
+            doc["tech"]["required_years_min"] = evidence["years"]
     # ONE level per posting: the card reads `tech.seniority`, the filter reads
     # `seniority`. `seniority` is the better-informed of the two here (it
     # knows the employer's own level codes), so the card mirrors it.
@@ -1505,6 +1512,26 @@ def upsert_posting(
     # The unchanged listing can be less informative than its full parse.
     # No parser will run again here, so restore the filter and card fields
     # only if this body, its parsed band and the unknown listing still match.
+    if before and before.get("level_evidence") and not doc.get("level_evidence"):
+        from services import posting_level_evidence
+        evidence = posting_level_evidence.current({**doc, "level_evidence": before["level_evidence"]})
+        guard = {**key, "content_hash": doc["content_hash"], "level_evidence": before["level_evidence"]}
+        if not evidence:
+            # A URL or title change need not change a normalized content hash.
+            # Discard the old enriched profile only if no newer parse arrived.
+            needs_parse = True
+            _postings().update_one(
+                {**guard, "requirements": before.get("requirements"),
+                 "canonical_url": doc["canonical_url"], "title_raw": doc["title_raw"]},
+                {"$unset": {"level_evidence": ""}, "$set": {"requirements": None}},
+            )
+        elif doc["seniority"] == SENIORITY_UNKNOWN:
+            # A teaser can have verified qualifications even before it has
+            # a stored description and a requirements profile.
+            restore = {"seniority": evidence["level"], "tech.seniority": evidence["level"]}
+            if evidence["years"] is not None:
+                restore["tech.required_years_min"] = evidence["years"]
+            _postings().update_one({**guard, "seniority": SENIORITY_UNKNOWN}, {"$set": restore})
     level = prev_req.get("job_level")
     if not needs_parse and doc.get("seniority") == SENIORITY_UNKNOWN and level in SENIORITY_LEVELS:
         recovered = {"seniority": level}
@@ -1958,8 +1985,11 @@ def mark_requirements_parsed(
         {"source": _safe_key(source, 60),
          "source_job_id": _safe_str(source_job_id, 200)},
         {"_id": 0, "role_family": 1, "tech": 1, "seniority": 1,
-         "posted_at": 1, "first_seen_at": 1, "title_raw": 1, "employer_name": 1},
+         "posted_at": 1, "first_seen_at": 1, "title_raw": 1, "employer_name": 1,
+         "level_evidence": 1, "source_job_id": 1, "canonical_url": 1, "content_hash": 1},
     ) or {}
+    from services import posting_level_evidence
+    posting_level_evidence.enrich_profile(doc, stored)
     # The extractor sees title and body but not the EMPLOYER, whose own level
     # code ("Software Engineer (L5)" at Netflix) is the stated level.
     from services import fit_score as _fs
@@ -2596,7 +2626,7 @@ _CARD_PROJECTION = {
     "employment_type": 1, "posted_at": 1, "posted_at_confidence": 1,
     "cost_class": 1, "source_quality": 1, "content_hash": 1, "requirements": 1,
     "status": 1, "last_verified_at": 1, "description_ref": 1,
-    "description_chars": 1, "industry": 1, "ats": 1, "tenant": 1,
+    "description_chars": 1, "industry": 1, "ats": 1, "tenant": 1, "level_evidence": 1,
     # Whether the body is the full description or only a listing teaser, so a
     # card can say its score is provisional (`inventory_feed._row`).
     "body_state": 1,
@@ -2706,7 +2736,7 @@ def find_parsed_requirements(content_hash: str) -> Optional[Dict[str, Any]]:
     doc = _postings().find_one(
         {"content_hash": ch, "normalization_version": NORMALIZATION_VERSION,
          "requirements.extractor_version": EXTRACTOR_VERSION,
-         "requirements.source_content_hash": ch},
+         "requirements.source_content_hash": ch, "level_evidence": {"$exists": False}},
         {"_id": 0, "requirements": 1},
     )
     return (doc or {}).get("requirements")

@@ -745,6 +745,10 @@ class IcimsProvider(AtsProvider):
 
         if not description:
             description = self._body_text(body)
+        elif host == "careers-steampunk.icims.com" and "qualifications" not in description.lower():
+            full = self._body_text(body)
+            if "qualifications" in full.lower() and len(full) > len(description):
+                description = full
 
         if not description and not posted:
             return None
@@ -808,9 +812,11 @@ class IcimsProvider(AtsProvider):
                     '//div[contains(@class,"iCIMS_MainWrapper")]'):
             nodes = doc.xpath(sel)
             if nodes:
-                text = html_to_text(
-                    __import__("lxml.html", fromlist=["tostring"])
-                    .tostring(nodes[0], encoding="unicode"))
+                # iCIMS can publish Overview, Responsibilities and Qualifications
+                # as separate siblings. Avoid duplicating nested sections.
+                selected = set(nodes)
+                text = "\n".join(html_to_text(lxml_html.tostring(n, encoding="unicode"))
+                                 for n in nodes if selected.isdisjoint(n.iterancestors()))
                 if len(text) > 120:
                     return text
         return ""

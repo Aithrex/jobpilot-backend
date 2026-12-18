@@ -443,6 +443,11 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         requisition = source_job_id.rsplit(":", 1)[-1].strip()
         if requisition:
             req_key = f"req|{tenant_raw}|{requisition}"
+    if doc.get("level_evidence"):
+        from services import posting_level_evidence
+        evidence = posting_level_evidence.current(doc)
+        if evidence and evidence.get("requisition"):
+            req_key = f"req|{tenant_raw}|{evidence['requisition']}"
 
     locations = doc.get("locations") or []
     first = locations[0] if isinstance(locations, list) and locations else {}
