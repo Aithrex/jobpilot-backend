@@ -746,13 +746,15 @@ def select_resume_content(
     while _measure(renderer, working) > avail and attempts < 260:
         attempts += 1
         summary = str(working.get("summary") or "")
-        shortened = _shorten_summary(summary)
+        shortened = summary if prefs.get("summary_locked") else _shorten_summary(summary)
         if shortened != summary:
             working["summary"] = shortened
             if _measure(renderer, working) <= avail:
                 continue
 
-        consolidated = _consolidate_skills(working.get("skills"))
+        consolidated = working.get("skills")
+        if not (prefs.get("locked_fact_ids") or prefs.get("locked_skills")):
+            consolidated = _consolidate_skills(consolidated)
         if consolidated != working.get("skills"):
             working["skills"] = consolidated
             if _measure(renderer, working) <= avail:

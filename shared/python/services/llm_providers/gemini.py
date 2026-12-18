@@ -345,6 +345,7 @@ class GeminiProvider(LLMProvider):
             try:
                 return self._generate_one(
                     model=candidate, contents=contents, config=config, max_retries=0,
+                    fallback=candidate != model,
                 )
             except LLMRetriesExhaustedError as e:
                 if not self._is_quota(e):
@@ -352,9 +353,10 @@ class GeminiProvider(LLMProvider):
                 logger.warning("Gemini model %s out of quota, trying the next one", candidate)
         return self._generate_one(
             model=chain[-1], contents=contents, config=config, max_retries=max_retries,
+            fallback=chain[-1] != model,
         )
 
-    def _generate_one(self, *, model: str, contents, config, max_retries: int):
+    def _generate_one(self, *, model: str, contents, config, max_retries: int, fallback=False):
         """Single entry point for every Gemini API call, with retry policy."""
         client = self.lazy_client()
 
@@ -371,7 +373,7 @@ class GeminiProvider(LLMProvider):
                 )
                 llm_usage.record(
                     model=model, usage=getattr(response, "usage_metadata", None),
-                    seconds=time.time() - started,
+                    seconds=time.time() - started, retries=attempt, fallback=fallback,
                 )
                 return response
             except Exception as e:
@@ -385,7 +387,8 @@ class GeminiProvider(LLMProvider):
                 )
                 time.sleep(wait)
 
-        llm_usage.record(model=model, seconds=time.time() - started, ok=False)
+        llm_usage.record(model=model, seconds=time.time() - started, ok=False,
+                         retries=max(0, attempts - 1), fallback=fallback)
         raise LLMRetriesExhaustedError(
             f"AI service unavailable after {attempts} attempt(s): {last_error}"
         )

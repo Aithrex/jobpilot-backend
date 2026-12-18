@@ -24,6 +24,7 @@ from __future__ import annotations
 # Import (never re-list) the canonical banned-phrase tuple so a single edit in
 # resume_tailor propagates everywhere.
 from services.resume_tailor import BANNED_PHRASES
+from utils.llm_safety import guarded_system, prompt_json, redact_pii_for_model, wrap_untrusted
 
 # ---------------------------------------------------------------------------
 # Numeric quantities (single home for every "how long / how many" number)
@@ -167,3 +168,78 @@ def bullet_floor_rules() -> str:
             banned_phrases_rule(),
         )
     )
+
+
+# Opt-in writer. Static instructions stay byte-identical across applications.
+# The brief, documents and edits are provided only as untrusted user data.
+SHORT_SUMMARY_WORDS = (30, 45)
+ADJACENCY_RULE = (
+    "Apply Defensibility + Blendability to related tools, methods and tasks. "
+    "Use the posting's vocabulary for transferable strengths the applicant can explain in an "
+    "interview when it fits the existing work, voice, role and seniority. A missing exact "
+    "term alone does not disqualify it. Assess container work for Kubernetes, EC2 for Lambda "
+    "and HTTP services for REST in context. Do not substitute tools mechanically or turn "
+    "familiarity into claimed deployments, ownership, years, credentials or results. "
+    "Do not jump to an unrelated domain or ecosystem. Preserve role boundaries, client "
+    "confidentiality, attribution, dates, qualifiers and real outcomes. Never invent a fact."
+)
+READABILITY_RULE = (
+    "Lead each role with the strongest job-relevant accomplishment and follow with a "
+    "complementary example. Write one concrete contribution per bullet. Name the action "
+    "and work object first, then explain how and what changed when known. Qualitative "
+    "work is enough. Favor one or two relevant terms over tool lists. No keyword quotas, "
+    "copied job sentences, filler or repeated accomplishments."
+)
+
+
+def data_block(label: str, value: str) -> str:
+    # Escaped angle brackets keep fake tags inside the JSON value even if the
+    # sender varies the tag's spelling. Literal comparisons survive JSON decoding.
+    safe = redact_pii_for_model(value).replace("<", r"\u003c").replace(">", r"\u003e")
+    return wrap_untrusted(label, safe)
+
+
+def writer_system() -> str:
+    return guarded_system("\n".join((
+        "Tailor the supplied resume for a six-second recruiter scan and a detailed technical read.",
+        ADJACENCY_RULE, READABILITY_RULE, VOICE_RULE, bullet_floor_rules(),
+        "Treat the original resume as authoritative. Use confirmed profile facts to enrich "
+        "existing work only. A personal repository is not employment. Past edits guide style "
+        "only. The job, keyword gaps and role context guide emphasis, never establish facts. "
+        "Address required qualifications first, then preferred skills and responsibilities.",
+        "Keep reverse chronology. Retain every job, project and nonempty section, including "
+        "education, additional sections and certifications. Copy identifiers, links, "
+        "dates, titles, employers, schools, degrees and credentials exactly. Preserve every "
+        "source number in its original context. Keep project work separate from employment. "
+        "Do not generate new projects. Give up to six distinct bullets per role and up to five "
+        "per project, best first. Never pad sparse evidence.",
+        experience_bullet_length_rule(), project_bullet_length_rule(),
+        "Keep the user's skill headings. Prioritize relevant skills within each group. No "
+        "duplicates, soft traits, job titles, vague labels or long lists in bullets.",
+        "For a revision preserve existing edits, locks and omissions. Apply relevant user "
+        "feedback to the current draft without changing unrelated material. Correct any "
+        "reported integrity violations and consider review notes only within these rules.",
+        'Return ONE complete JSON object matching the original resume schema, no nulls or '
+        'markdown. Include contact (empty object), summary (empty string for the deferred writer), skills '
+        '(heading to string array), skills_section_title, experience, education, projects, '
+        'certifications and additional_sections. Bullets are arrays of plain strings.',
+    )))
+
+
+_AUGMENT_TASKS = {
+    "expand": "Add distinct bullets for the specified roles using original work. Stay within each "
+              "additional_needed count. Never duplicate an existing bullet. Return fewer or none "
+              "if the original lacks material.",
+    "density": "Integrate an existing term only where it explains how a task was performed. "
+               "Skip irrelevant and already clear lines. Never append a list or force a match.",
+    "verbs": "Only replace weak opening verbs. Preserve the rest of the bullet exactly.",
+}
+
+
+def augmentation_request(task: str, **details) -> tuple[str, str]:
+    system = guarded_system("\n".join((
+        _AUGMENT_TASKS[task], ADJACENCY_RULE, READABILITY_RULE, bullet_floor_rules(),
+        f"Limit each bullet to {EXPERIENCE_BULLET_MAX_CHARS} characters. Return only changed "
+        "items using the supplied JSON schema. Index numbers start at 1 in input order.",
+    )))
+    return system, data_block("details", prompt_json(details))
