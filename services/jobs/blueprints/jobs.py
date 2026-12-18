@@ -994,12 +994,8 @@ def _radar_sized_body(limit, message):
 def muse_webhook():
     """Machine-only webhook. Authenticate before parsing JSON."""
     from services import muse_webhook as muse
-    if request.content_length is None or request.content_length > muse.MAX_BYTES:
-        return jsonify(error="invalid_size"), 413
-    if request.mimetype != "application/json":
-        return jsonify(error="expected_json"), 415
     try:
-        result, status = muse.receive(request.get_data(cache=False), request.headers)
+        result, status = muse.receive(request)
         return jsonify(result), status
     except muse.Refusal as exc:
         return jsonify(error=exc.code), exc.status

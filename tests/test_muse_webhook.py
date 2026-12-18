@@ -83,14 +83,38 @@ def test_bearer_dry_run_and_delivery(app, db, event, monkeypatch):
     assert send(app, event, **auth).get_json() == {"status": "dry_run", "stored": False}
     assert not db.muse_events.find_one()
     monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
-    assert send(app, event, **auth, offset=-600).status_code == 403
-    assert send(app, event, **auth, offset=-600, **{"X-Timestamp": str(int(time.time()))}).status_code == 403
+    assert send(app, event, **auth, offset=-600).status_code == 400
+    assert send(app, event, **auth, offset=600).status_code == 400
+    assert send(app, event, **auth, offset=-600, **{"X-Timestamp": str(int(time.time()))}).status_code == 400
+    assert send(app, event, **auth, **{"X-Timestamp": ""}).status_code == 400
     assert send(app, dict(event, event="job.filed"), **auth).status_code == 400
     assert send(app, event, **auth).status_code == 202
     assert send(app, event, **auth).get_json()["status"] == "duplicate"
     assert TOKEN not in str(db.muse_events.find_one())
     assert drain()["created"] == 1
     assert db.job_postings.find_one()["description_text"] == BODY
+
+
+def test_sender_error_precedence_and_failed_duplicate(app, db, event, monkeypatch):
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "off")
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    disabled = app.test_client().post(PATH)
+    assert disabled.status_code == 503
+    assert disabled.get_json() == {"status": "webhook_disabled"}
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
+    assert send(app, event, offset=-600, sign=False).status_code == 403
+    auth = dict(sign=False, Authorization="Bearer " + TOKEN)
+    bad = send(app, event, **auth, offset=-600, **{"X-Job-Event": "job.closed"})
+    assert bad.get_json()["error"] == "unsupported_event"
+    bad = send(app, event, **auth, offset=-600, **{"Idempotency-Key": "other"})
+    assert bad.get_json()["error"] == "key_mismatch"
+    assert send(app, event, **auth).status_code == 202
+    assert send(app, event, **auth).get_json() == {"status": "duplicate"}
+    db.muse_events.update_one({"_id": event["idempotency_key"]}, {"$set": {"state": "failed"}})
+    assert send(app, event, **auth).get_json() == {"status": "duplicate", "state": "failed"}
+    event["job"]["title"] = "Changed"
+    assert send(app, event, **auth).status_code == 409
 
 
 def test_auth_methods_are_exclusive_and_fail_closed(app, db, event, monkeypatch):

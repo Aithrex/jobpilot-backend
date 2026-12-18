@@ -72,30 +72,13 @@ def _object(pairs):
     return obj
 
 
-def _authenticate(raw, headers, auth, credential, now):
-    stamp = headers.get("X-Timestamp", "")
-    if not re.fullmatch(r"[0-9]{10}", stamp) or abs(int(now.timestamp()) - int(stamp)) > 300:
-        raise Refusal(403, "invalid_timestamp")
-    if auth == "bearer":
-        token = re.fullmatch(r"(?i:Bearer) ([a-fA-F0-9]{64})", headers.get("Authorization", ""))
-        if ("X-Signature" in headers or not token
-                or not hmac.compare_digest(hashlib.sha256(token[1].encode()).digest(), credential)):
-            raise Refusal(403, "bad_credentials")
-    else:
-        received = headers.get("X-Signature", "")
-        expected = "sha256=" + hmac.new(credential, raw, hashlib.sha256).hexdigest()
-        if ("Authorization" in headers or not received.isascii()
-                or not hmac.compare_digest(expected, received)):
-            raise Refusal(403, "bad_signature")
+def _envelope(raw, headers, now, auth):
     try:
         event = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
     except (ValueError, RecursionError):
         raise Refusal(400, "invalid_json") from None
     if not isinstance(event, dict) or set(event) != {"event", "event_id", "idempotency_key", "sent_at", "job"}:
         raise Refusal(400, "invalid_envelope")
-    # Bind the header to the event time, which is also signed in HMAC mode.
-    if int(_timestamp(event["sent_at"]).timestamp()) != int(stamp):
-        raise Refusal(403, "timestamp_mismatch")
     if event["event"] != EVENT or headers.get("X-Job-Event") != EVENT:
         raise Refusal(400, "unsupported_event")
     for name in ("event_id", "idempotency_key"):
@@ -103,6 +86,12 @@ def _authenticate(raw, headers, auth, credential, now):
             raise Refusal(400, "invalid_identifier")
     if event["idempotency_key"] != headers.get("Idempotency-Key"):
         raise Refusal(400, "key_mismatch")
+    # Muse distinguishes clock problems from rejected credentials. Legacy
+    # HMAC senders treat timestamp failures as a signature failure.
+    stamp = headers.get("X-Timestamp", "")
+    if (not re.fullmatch(r"[0-9]{10}", stamp) or abs(int(now.timestamp()) - int(stamp)) > 300
+            or int(_timestamp(event["sent_at"]).timestamp()) != int(stamp)):
+        raise Refusal(400 if auth == "bearer" else 403, "invalid_timestamp")
     return event
 
 
@@ -197,12 +186,29 @@ def _events(db):
     return events
 
 
-def receive(raw, headers):
+def receive(request):
     mode, auth, credential = _mode()
     if mode == "off":
-        raise Refusal(503, "webhook_disabled")
+        return {"status": "webhook_disabled"}, 503
+    headers = request.headers
+    if auth == "bearer":
+        token = re.fullmatch(r"(?i:Bearer) ([a-fA-F0-9]{64})", headers.get("Authorization", ""))
+        if ("X-Signature" in headers or not token
+                or not hmac.compare_digest(hashlib.sha256(token[1].encode()).digest(), credential)):
+            raise Refusal(403, "bad_credentials")
+    if request.content_length is None or request.content_length > MAX_BYTES:
+        raise Refusal(413, "invalid_size")
+    if request.mimetype != "application/json":
+        raise Refusal(415, "expected_json")
+    raw = request.get_data(cache=False)
+    if auth == "hmac":
+        received = headers.get("X-Signature", "")
+        expected = "sha256=" + hmac.new(credential, raw, hashlib.sha256).hexdigest()
+        if ("Authorization" in headers or not received.isascii()
+                or not hmac.compare_digest(expected, received)):
+            raise Refusal(403, "bad_signature")
     now = datetime.now(UTC)
-    event = _authenticate(raw, headers, auth, credential, now)
+    event = _envelope(raw, headers, now, auth)
     if get_rate_limiter().is_rate_limited("muse:authenticated", max_requests=600, window_seconds=60):
         raise Refusal(429, "rate_limited")
     job = _validate(event["job"], now)
@@ -219,7 +225,10 @@ def receive(raw, headers):
         prior = events.find_one({"_id": key}, {"digest": 1, "event_id": 1, "state": 1})
         if not prior or prior["digest"] != digest or prior["event_id"] != event["event_id"]:
             raise Refusal(409, "idempotency_conflict") from None
-        return {"status": "duplicate", "state": prior["state"]}, 200
+        result = {"status": "duplicate"}
+        if prior["state"] == "failed":
+            result["state"] = "failed"
+        return result, 200
     return {"status": "queued", "event_id": event["event_id"]}, 202
 
 
