@@ -13,6 +13,7 @@ from services import job_ingest_worker as worker, job_inventory_service as inven
 
 PATH = "/api/jobs/webhooks/muse"
 SECRET = "local-test-" + "a" * 32
+TOKEN = "a7" * 32
 URL = "https://acme.wd5.myworkdayjobs.com/External/job/Austin/Software-Engineer_JR1001"
 BODY = ("Build reliable distributed data pipelines for our engineering team in Austin.\n"
         "Minimum qualifications\n3 years of Python experience.\nPreferred qualifications\nSQL and Docker.")
@@ -31,6 +32,8 @@ def db(mock_db, monkeypatch):
     for name in ("muse_events", "job_postings", "posting_sightings"):
         mock_db[name].delete_many({})
     monkeypatch.setenv("MUSE_WEBHOOK_SECRET", SECRET)
+    monkeypatch.delenv("MUSE_WEBHOOK_AUTH", raising=False)
+    monkeypatch.delenv("MUSE_WEBHOOK_KEY_SHA256", raising=False)
     monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
     members = [{"member_key": "acme", "source": "workday", "vendor": "workday",
                 "tenant": "acme", "wd_host": "wd5", "site": "External",
@@ -54,19 +57,59 @@ def event():
                     "location": "Austin, TX", "title": "Software Engineer", "description": BODY}}
 
 
-def send(app, event, *, offset=0, **override):
+def send(app, event, *, offset=0, sign=True, **override):
     stamp = int(time.time()) + offset
     event = dict(event, sent_at=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
     body = json.dumps(event).encode()
     headers = {"X-Timestamp": str(stamp), "X-Job-Event": event["event"],
                "Idempotency-Key": event["idempotency_key"],
                "X-Signature": "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()}
+    if not sign:
+        del headers["X-Signature"]
     headers.update(override)
     return app.test_client().post(PATH, data=body, headers=headers, content_type="application/json")
 
 
 def drain():
     return scheduled_jobs.dispatch_scheduled("muse_ingest")["result"]
+
+
+def test_bearer_dry_run_and_delivery(app, db, event, monkeypatch):
+    monkeypatch.delenv("MUSE_WEBHOOK_SECRET")
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "dry_run")
+    auth = dict(sign=False, Authorization="Bearer " + TOKEN)
+    assert send(app, event, **auth).get_json() == {"status": "dry_run", "stored": False}
+    assert not db.muse_events.find_one()
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
+    assert send(app, event, **auth, offset=-600).status_code == 403
+    assert send(app, event, **auth, offset=-600, **{"X-Timestamp": str(int(time.time()))}).status_code == 403
+    assert send(app, dict(event, event="job.filed"), **auth).status_code == 400
+    assert send(app, event, **auth).status_code == 202
+    assert send(app, event, **auth).get_json()["status"] == "duplicate"
+    assert TOKEN not in str(db.muse_events.find_one())
+    assert drain()["created"] == 1
+    assert db.job_postings.find_one()["description_text"] == BODY
+
+
+def test_auth_methods_are_exclusive_and_fail_closed(app, db, event, monkeypatch):
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    auth = "Bearer " + TOKEN
+    assert send(app, event, sign=False, Authorization=auth).status_code == 403
+    assert send(app, event, Authorization=auth).status_code == 403
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    assert send(app, event).status_code == 403
+    assert send(app, event, Authorization=auth).status_code == 403
+    for header in ("", "Basic " + TOKEN, "Bearer " + "1" * 64, auth + ", " + auth, TOKEN):
+        assert send(app, event, sign=False, Authorization=header).status_code == 403
+    for digest in ("", "bad", "z" * 64):
+        monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", digest)
+        assert send(app, event, sign=False, Authorization=auth).status_code == 503
+        assert drain()["disabled"]
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "unknown")
+    assert send(app, event).status_code == 503
+    assert not db.muse_events.find_one()
 
 
 def test_no_fetch_and_exactly_one_card(app, db, event):

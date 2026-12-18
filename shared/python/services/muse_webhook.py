@@ -1,4 +1,4 @@
-"""Signed public Workday events. No outbound job fetches or applicant data."""
+"""Authenticated public Workday events. No outbound job fetches or applicant data."""
 import hashlib
 import hmac
 import json
@@ -37,11 +37,18 @@ class Refusal(Exception):
 
 
 def _mode():
-    secret = os.environ.get("MUSE_WEBHOOK_SECRET", "").strip()
     mode = os.environ.get("MUSE_WEBHOOK_MODE", "off")
-    if len(secret.encode()) < 32 or mode not in ("dry_run", "on"):
-        return "off", b""
-    return mode, secret.encode()
+    auth = os.environ.get("MUSE_WEBHOOK_AUTH", "hmac")
+    if mode in ("dry_run", "on"):
+        if auth == "bearer":
+            digest = os.environ.get("MUSE_WEBHOOK_KEY_SHA256", "")
+            if re.fullmatch("[a-f0-9]{64}", digest):
+                return mode, auth, bytes.fromhex(digest)
+        elif auth == "hmac":
+            secret = os.environ.get("MUSE_WEBHOOK_SECRET", "").strip().encode()
+            if len(secret) >= 32:
+                return mode, auth, secret
+    return "off", "", b""
 
 
 def _timestamp(value, *, date_ok=False):
@@ -65,21 +72,28 @@ def _object(pairs):
     return obj
 
 
-def _authenticate(raw, headers, secret, now):
+def _authenticate(raw, headers, auth, credential, now):
     stamp = headers.get("X-Timestamp", "")
-    received = headers.get("X-Signature", "")
-    expected = "sha256=" + hmac.new(secret, raw, hashlib.sha256).hexdigest()
-    if (not re.fullmatch(r"[0-9]{10}", stamp)
-            or abs(int(now.timestamp()) - int(stamp)) > 300
-            or not received.isascii() or not hmac.compare_digest(expected, received)):
-        raise Refusal(403, "bad_signature")
+    if not re.fullmatch(r"[0-9]{10}", stamp) or abs(int(now.timestamp()) - int(stamp)) > 300:
+        raise Refusal(403, "invalid_timestamp")
+    if auth == "bearer":
+        token = re.fullmatch(r"(?i:Bearer) ([a-fA-F0-9]{64})", headers.get("Authorization", ""))
+        if ("X-Signature" in headers or not token
+                or not hmac.compare_digest(hashlib.sha256(token[1].encode()).digest(), credential)):
+            raise Refusal(403, "bad_credentials")
+    else:
+        received = headers.get("X-Signature", "")
+        expected = "sha256=" + hmac.new(credential, raw, hashlib.sha256).hexdigest()
+        if ("Authorization" in headers or not received.isascii()
+                or not hmac.compare_digest(expected, received)):
+            raise Refusal(403, "bad_signature")
     try:
         event = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
     except (ValueError, RecursionError):
         raise Refusal(400, "invalid_json") from None
     if not isinstance(event, dict) or set(event) != {"event", "event_id", "idempotency_key", "sent_at", "job"}:
         raise Refusal(400, "invalid_envelope")
-    # Muse signs just the raw body. Bind the header to the signed sent_at.
+    # Bind the header to the event time, which is also signed in HMAC mode.
     if int(_timestamp(event["sent_at"]).timestamp()) != int(stamp):
         raise Refusal(403, "timestamp_mismatch")
     if event["event"] != EVENT or headers.get("X-Job-Event") != EVENT:
@@ -184,12 +198,12 @@ def _events(db):
 
 
 def receive(raw, headers):
-    mode, secret = _mode()
+    mode, auth, credential = _mode()
     if mode == "off":
         raise Refusal(503, "webhook_disabled")
     now = datetime.now(UTC)
-    event = _authenticate(raw, headers, secret, now)
-    if get_rate_limiter().is_rate_limited("muse:signed", max_requests=600, window_seconds=60):
+    event = _authenticate(raw, headers, auth, credential, now)
+    if get_rate_limiter().is_rate_limited("muse:authenticated", max_requests=600, window_seconds=60):
         raise Refusal(429, "rate_limited")
     job = _validate(event["job"], now)
     if mode == "dry_run":
@@ -241,7 +255,7 @@ def _ingest(db, job, now):
             return "held"
         inventory.touch_seen(source, [sid], now=now)
         if not held.get("requirements") or held["requirements"].get("source_content_hash") != held["content_hash"]:
-            # Recover a crash between upsert and parsing from the signed inbox.
+            # Recover a crash between upsert and parsing from the authenticated inbox.
             # A different delivery must never supply requirements for this JD.
             digest = inventory.compute_content_hash(
                 employer_id=held["employer_id"], title_normalized=held["title_normalized"],
