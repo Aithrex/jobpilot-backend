@@ -98,3 +98,45 @@ def test_no_new_level_from_ambiguous_body(title, body):
 def test_primary_reading_wins():
     assert fs.extract_requirements("At least 60 months of experience.", "Junior Developer")["job_level"] == "entry"
     assert fs.level_from_signals("Engineer", description="As an SDE II on this team.", required_years=8) == "staff"
+
+
+@pytest.mark.parametrize("title,body,band,years", [
+    ("Software Engineer", "任职要求： 1. 正规院校计算机或相关专业本科及以上学历， 2 年及以上工作经验。熟悉 SQL 者优先。", "entry", 2),
+    ("Java Developer", "Наявність досвіду комерційної розробки на мові Java "
+     "(версії 11 та вище) терміном не менше 3-х років.", "mid", 3),
+    ("Fullstack Cloud Developer", "Din profil: Minst 5 års erfarenhet av molnutveckling.", "senior", 5),
+    ("Développeur back-end sénior, plateforme", "Vous développez des services.", "senior", None),
+    ("Software Automation Project Engineer", "This role is aimed at newly qualified engineers "
+     "and engineers with limited professional experience.", "entry", None),
+    ("Dev Degree 2027", "What does a Dev Degree intern do? You will write software.", "intern", None),
+])
+def test_reviewed_software_evidence(title, body, band, years):
+    req = fs.extract_requirements(body, title)
+    assert req["job_level"] == band
+    assert req["required_years"] == years
+    assert inv._safe_jd_block(req["jd"])["experience"]["min_years"] == years
+    assert inv.seniority_of(title, description=body) == band
+    assert inventory_feed.description_levels(body, title, "Example")["seniority"] == band
+
+
+@pytest.mark.parametrize("title,body", [
+    ("Software Engineer", "任职要求：有 5 年及以上工作经验者优先。"),
+    ("Software Engineer", "任职要求：优先考虑， 5 年及以上工作经验。"),
+    ("Software Engineer", "任职要求：本科， 5 年及以上工作经验。或硕士 2 年工作经验。"),
+    ("Cloud Developer", "Preferred: Din profil: Minst 5 års erfarenhet av utveckling."),
+    ("Software Engineer", "任职要求：1-2 年及以上工作经验。"),
+    ("Software Engineer", "任职要求：2 年及以上工作经验。或者 5 年及以上工作经验。"),
+    ("Cloud Developer", "Meriterande: minst 5 års erfarenhet av utveckling."),
+    ("Cloud Developer", "Vi har minst 5 års erfarenhet av utveckling."),
+    ("Java Developer", "Підтримка продукту терміном не менше 3-х років."),
+    ("Developer", "What does a Dev Degree intern do? You will mentor them."),
+    ("Engineer", "This role is aimed at newly qualified engineers and experienced leaders."),
+    ("Developer", "You will mentor newly qualified engineers with limited experience."),
+    ("Développeur sénior ou confirmé", "Plusieurs niveaux."),
+    ("Product Engineering Specialist", "Din profil: Minst 5 års erfarenhet av test."),
+    ("Software Engineer", "Own architecture. Lead projects. Mentor the team."),
+])
+def test_reviewed_evidence_rejects_weak_or_unrelated_statements(title, body):
+    req = fs.extract_requirements(body, title)
+    assert req["job_level"] is None
+    assert req["required_years"] is None

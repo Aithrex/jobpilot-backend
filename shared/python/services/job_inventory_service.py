@@ -575,9 +575,12 @@ def seniority_of(title: Any, *, description: Any = "",
     retrieval (`find_active_fresh` always ORs it in).
     """
     try:
-        from services import fit_score
+        from services import fit_score, jd_level_evidence
+        # Grouping strips accents, which can erase a stated rank ("sénior").
+        raw = _safe_str(title, _MAX_TITLE_CHARS)
+        use_raw = not raw.isascii() and jd_level_evidence.localized_title_level(raw.lower())
         level = fit_score.level_from_signals(
-            normalize_title(title), description=description,
+            raw if use_raw else normalize_title(raw), description=description,
             required_years=required_years)
         # The employer's own level code ("(L5)") is read off the RAW title:
         # `normalize_title` drops the parenthetical that carries it.

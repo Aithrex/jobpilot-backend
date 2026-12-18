@@ -71,6 +71,53 @@ _WORDS = re.compile(r"\b([a-z]+) or more years (?:building|developing|designing)
 _OPTIONAL = re.compile(r"\b(?:preferred|ideally|nice to have|desirable|optional|a plus|not required)\b")
 
 
+# Additional software evidence reviewed against full postings. Require the
+# qualification context too: "at least N years" can refer to a product or
+# company, and the year in a programme name is not experience.
+_SOFTWARE = re.compile(r"\b(?:software|developer|développeu(?:r|se)|programmer|dev degree)\b")
+_FRENCH_SENIOR = re.compile(
+    r"^développeu(?:r|se)(?: (?!ou |et |junior |confirmé )[\w-]+){0,4} séniore?(?:,|$)")
+_NEW_ENGINEERS = re.compile(
+    r"\bthis (?:role|position) is (?:aimed at|designed for) newly qualified "
+    r"engineers (?:and engineers )?with limited professional experience\b")
+_INTERN_PROGRAM = re.compile(r"\bwhat does an? ([a-z]+ degree) intern do\?")
+_SOFTWARE_YEARS = re.compile(
+    r"(?:任职要求|岗位要求|职位要求)[：:][^。！？]{0,80}?[，,：:]\s*(\d{1,2})\s*年及以上工作经验(?=[。；;]|$)"
+    r"|\b(?:din profil|kvalifikationer|krav)[: ]+minst (\d{1,2}) års erfarenhet av \w*utveckling\b"
+    r"|\bдосвіду комерційної розробки [^.;!?]{0,90}?терміном не менше (\d{1,2})(?:-х)? (?:років|роки)\b")
+_ALTERNATIVE = re.compile(
+    r"或者|[。；]\s*或|"
+    r"\b(?:meriterande|eller minst|бажано|або не менше)\b")
+
+
+def localized_title_level(title):
+    """Read the original spelling before inventory grouping drops accents."""
+    if _FRENCH_SENIOR.match(title) and not _UNSAFE.search(title):
+        return "senior"
+    return None
+
+
+def _software_evidence(title, text, bands, durations):
+    if not _SOFTWARE.search(title) or re.search(r"\bhardware\b", title):
+        return
+    if _ALTERNATIVE.search(title) or _ALTERNATIVE.search(text):
+        return
+    if _NEW_ENGINEERS.search(text):
+        bands.add("entry")
+    program = _INTERN_PROGRAM.search(text)
+    if program and re.fullmatch(re.escape(program[1]) + r"(?: 20\d\d)?", title):
+        bands.add("intern")
+    if text.count("年及以上工作经验") > 1:
+        return
+    for match in _SOFTWARE_YEARS.finditer(text):
+        before = text[max(0, match.start() - 80):match.start()].rsplit(".", 1)[-1]
+        if _OPTIONAL.search(before) or re.search(r"优先|加分|\d+\s*年[^。]{0,20}或", match[0]):
+            continue
+        years = int(next(g for g in match.groups() if g))
+        if 0 < years <= 20:
+            durations.add((years, None, False))
+
+
 def _durations(text):
     from services import jd_profile
 
@@ -111,6 +158,7 @@ def read(title: str, body: str) -> Evidence:
         bands.add(fit_score.title_level(match[1] or match[2]))
 
     durations = set(_durations(text))
+    _software_evidence(title, text, bands, durations)
     for years, _, _ in durations:
         bands.add(fit_score._level_from_years(years))
     if len(bands) != 1:
