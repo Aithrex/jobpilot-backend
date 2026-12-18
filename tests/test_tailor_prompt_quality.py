@@ -138,7 +138,18 @@ def test_initial_and_regeneration_use_same_policy_without_shared_cache(monkeypat
     initial["summary"] = "User edit."
     revised = t.regenerate(original, initial, job, "Prioritize Python. 123-45-6789")
     assert len(calls) == 2
+    assert initial["tailoring_preferences"]["page_length"] == "one"
     for call in calls:
+        assert "source_evidence" in call["prompt"] and "experience[0].bullets[0]" in call["prompt"]
         assert call["system"] == prompt_rules.writer_system() and not call.get("cache")
         assert "test@example.com" not in call["prompt"] and "123-45-6789" not in call["prompt"]
     assert revised["summary"] == "User edit." and revised["contact"] == original["contact"]
+
+
+def test_evidence_index_only_points_to_demonstrated_work():
+    from services import tailor_quality
+    source = {"skills": {"Tools": ["Docker"]},
+              "projects": [{"bullets": ["Python, SQL.", "Deployed a Python API for billing."]}]}
+    job = {"required_skills": ["Python", "SQL", "Docker", "AWS"]}
+    assert tailor_quality.source_evidence(source, job) == {"projects[0].bullets[1]": ["Python"]}
+    assert tailor_quality.source_evidence(source, {}) == {}

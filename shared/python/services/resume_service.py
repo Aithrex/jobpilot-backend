@@ -1065,6 +1065,64 @@ def _resolve_tailor_base(
     return resume, selection
 
 
+def _score_document(svc, payload: dict, *, local_only=False) -> dict:
+    """Use the same rendered document, rubric and source comparison for every score."""
+    # Render the PDF too so the scorer can run the parseability
+    # check — extracts text via pypdf and verifies real-ATS-style
+    # parsing (contact, sections, glyph integrity). A failed render
+    # is passed through as render_error so the scorer fails LOUDLY
+    # (parseability 0, overall capped) instead of silently skipping.
+    pdf_bytes = None
+    render_error = None
+    resolution = None
+    try:
+        pdf_bytes, resolution = svc.renderer.generate_pdf(payload["tailored_resume"])
+    except Exception as e:
+        logger.warning("ATS scoring: PDF render failed: %s", type(e).__name__)
+        render_error = "PDF render failed"
+
+    def _run_score(p: dict):
+        source = p.get("source_resume")
+        return svc.scorer.score(
+            p["tailored_resume"],
+            p["jd_analysis"],
+            pdf_bytes=pdf_bytes,
+            render_error=render_error,
+            page_outcome=None if resolution is None else resolution.outcome,
+            # The resume it was tailored from, scored by the same rules,
+            # so the person sees how far tailoring moved it.
+            **({"local_only": True} if local_only else {}),
+            source_resume=source if isinstance(source, dict) else None,
+        )
+
+    # Package 2: pin assessment-v2 policy on this job when enabled so a
+    # mid-flight flag flip cannot change the rubric for this run.
+    from services import assessment_service as _assess
+    if _assess.enabled() or payload.get("assessment_policy_version"):
+        payload = _assess.adapt_ats_scores_job_payload(payload)
+        result = _assess.policy_context(_run_score)(payload)
+    else:
+        result = _run_score(payload)
+    return result
+
+
+def _draft_scores(svc, result, jd_analysis, structured):
+    """Run inside the existing job. Keep score data out of the resume and its hash."""
+    try:
+        from services import assessment_service, tailoring_pipeline
+        # The evidence paths own their review. Never repeat it or synthesize a
+        # numeric score for an assessment that intentionally has no overall.
+        if assessment_service.enabled() or tailoring_pipeline.is_result(result):
+            return result.get("ats_scores")
+        return _score_document(svc, {
+            "tailored_resume": result, "jd_analysis": jd_analysis,
+            "source_resume": structured,
+        }, local_only=True)
+    except Exception as exc:
+        logger.warning("Initial ATS unavailable, allow manual retry: %s", type(exc).__name__)
+        return None
+
+
 def _persist_tailoring_record(
     user_email: str,
     resume: Dict[str, Any],
@@ -1074,6 +1132,7 @@ def _persist_tailoring_record(
     source: str,
     source_job_id: Optional[str] = None,
     base_selection: Optional[Dict[str, Any]] = None,
+    ats_scores: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Worker-side canonical tailoring_records persistence (spec 1.5).
 
@@ -1089,7 +1148,7 @@ def _persist_tailoring_record(
         _db = _DBC().get_db()
         col = _db.tailoring_records
         now = datetime.now(timezone.utc)
-        initial = build_initial_version(result, source="initial", ats_scores=None)
+        initial = build_initial_version(result, source="initial", ats_scores=ats_scores)
         job_data = {
             "job_id": source_job_id or "",
             "title": (jd_analysis or {}).get("job_title") or "",
@@ -1116,7 +1175,8 @@ def _persist_tailoring_record(
                     "tailored_resume": result,
                     "versions": [initial],
                     "current_version_id": initial["version_id"],
-                    "ats_scores": None,
+                    "ats_scores": ats_scores,
+                    "ats_scored_at": now if ats_scores else None,
                     "source": source,
                     "source_job_id": existing.get("source_job_id") or source_job_id,
                     "application.status": next_status,
@@ -1141,7 +1201,8 @@ def _persist_tailoring_record(
             "tailored_resume": result,
             "versions": [initial],
             "current_version_id": initial["version_id"],
-            "ats_scores": None,
+            "ats_scores": ats_scores,
+            "ats_scored_at": now if ats_scores else None,
             "created_at": now,
             "updated_at": now,
             "source": source,
@@ -1245,7 +1306,8 @@ def prepare_tailored_artifact(user_email: str, jd_text: str) -> Dict[str, Any]:
         raise ValueError("tailored_artifact_requires_review")
 
     record_id = _persist_tailoring_record(
-        user_email, resume, jd_text or "", jd_analysis, result, "auto_apply_prepare"
+        user_email, resume, jd_text or "", jd_analysis, result, "auto_apply_prepare",
+        ats_scores=_draft_scores(svc, result, jd_analysis, structured),
     )
     if not record_id:
         raise ValueError("tailoring_record_persist_failed")
@@ -1982,6 +2044,7 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                     ),
                 )
 
+                ats = _draft_scores(svc, result, jd_analysis, structured)
                 # Guest-owned tailoring record: user_email stays None until
                 # /guest/claim flips ownership to the signed-up account.
                 record_id = None
@@ -1992,7 +2055,6 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
 
                     _db = _DBC().get_db()
                     record_id = str(_uuid.uuid4())
-                    ats = result.get("ats_scores")
                     initial = build_initial_version(result, source="initial", ats_scores=ats)
                     if result.get("assessment_id"):
                         initial["assessment_id"] = result["assessment_id"]
@@ -2024,6 +2086,7 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                 guest_service.complete_reservation(guest_id, job_id, record_id)
 
                 final_result = {
+                    "ats_scores": ats,
                     "tailored_resume": result,
                     "jd_analysis": jd_analysis,
                     "record_id": record_id,
@@ -2154,14 +2217,13 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                     gen_policy["allow"] and not gen_policy["evidence_only"]
                 ),
             )
-            # Worker-persisted canonical record (spec 1.5) — record_id rides
-            # the job result; /save-record attaches ATS scores idempotently.
+            ats = _draft_scores(svc, result, payload["jd_analysis"], structured)
             record_id = _persist_tailoring_record(
                 user_email, resume, "", payload["jd_analysis"], result, "tailor",
                 source_job_id=(payload.get("source_job_id") or "").strip() or None,
-                base_selection=base_selection,
+                base_selection=base_selection, ats_scores=ats,
             )
-            out: Dict[str, Any] = {"tailored_resume": result, "record_id": record_id}
+            out: Dict[str, Any] = {"tailored_resume": result, "record_id": record_id, "ats_scores": ats}
             if base_selection:
                 out["base_selection"] = base_selection
             svc.complete_job(job_id, out)
@@ -2216,7 +2278,8 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                     gen_policy["allow"] and not gen_policy["evidence_only"]
                 ),
             )
-            svc.complete_job(job_id, {"tailored_resume": result})
+            ats = _draft_scores(svc, result, payload["jd_analysis"], structured)
+            svc.complete_job(job_id, {"tailored_resume": result, "ats_scores": ats})
 
         # (verify_resume branch below reuses the same verification helper.)
 
@@ -2513,14 +2576,15 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                     gen_policy["allow"] and not gen_policy["evidence_only"]
                 ),
             )
-            # Worker-persisted canonical record (spec 1.5).
+            ats = _draft_scores(svc, result, jd_analysis, structured)
             record_id = _persist_tailoring_record(
                 user_email, resume, jd_text, jd_analysis, result,
                 "extract_and_tailor",
                 source_job_id=(payload.get("source_job_id") or "").strip() or None,
-                base_selection=base_selection,
+                base_selection=base_selection, ats_scores=ats,
             )
             complete_payload: Dict[str, Any] = {
+                "ats_scores": ats,
                 "tailored_resume": result,
                 "jd_analysis": jd_analysis,
                 "record_id": record_id,
@@ -2562,6 +2626,7 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
             if not result.get("ats_scores"):
                 _attach_ats_keyword_audit(result, jd_analysis)
 
+            ats = _draft_scores(svc, result, jd_analysis, structured)
             # ── Wire the batch result into the same lifecycle as a single-row
             # tailor — create a tailoring_record (so it surfaces in My Resumes /
             # Tailored / Applications), record a streak increment, and mark the
@@ -2575,7 +2640,6 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                 from utils.db_connect import DBConnect
                 _db = DBConnect().get_db()
                 rid = str(_uuid.uuid4())
-                ats = result.get("ats_scores")
                 initial = build_initial_version(result, source="initial", ats_scores=ats)
                 if result.get("assessment_id"):
                     initial["assessment_id"] = result["assessment_id"]
@@ -2631,48 +2695,34 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
                     "tailored_resume": result,
                     "jd_analysis": jd_analysis,
                     "record_id": record_id_for_response,
+                    "ats_scores": ats,
                     "source_job_id": source_job_id,
                     **({"base_selection": base_selection} if base_selection else {}),
                 },
             )
 
         elif job_type == "ats_scores":
-            # Render the PDF too so the scorer can run the parseability
-            # check — extracts text via pypdf and verifies real-ATS-style
-            # parsing (contact, sections, glyph integrity). A failed render
-            # is passed through as render_error so the scorer fails LOUDLY
-            # (parseability 0, overall capped) instead of silently skipping.
-            pdf_bytes = None
-            render_error = None
-            resolution = None
-            try:
-                pdf_bytes, resolution = svc.renderer.generate_pdf(payload["tailored_resume"])
-            except Exception as e:
-                logger.warning("ATS scoring: PDF render failed: %s", e)
-                render_error = f"PDF render failed: {e}"
-
-            def _run_score(p: dict):
-                source = p.get("source_resume")
-                return svc.scorer.score(
-                    p["tailored_resume"],
-                    p["jd_analysis"],
-                    pdf_bytes=pdf_bytes,
-                    render_error=render_error,
-                    page_outcome=None if resolution is None else resolution.outcome,
-                    # The resume it was tailored from, scored by the same rules,
-                    # so the person sees how far tailoring moved it.
-                    source_resume=source if isinstance(source, dict) else None,
-                )
-
-            # Package 2: pin assessment-v2 policy on this job when enabled so a
-            # mid-flight flag flip cannot change the rubric for this run.
-            from services import assessment_service as _assess
-            if _assess.enabled() or payload.get("assessment_policy_version"):
-                payload = _assess.adapt_ats_scores_job_payload(payload)
-                result = _assess.policy_context(_run_score)(payload)
+            if payload.get("recover_record_id"):
+                from utils.db_connect import DBConnect
+                scores = _draft_scores(svc, payload["tailored_resume"], payload["jd_analysis"], None)
+                saved = False
+                if scores and scores.get("overall") is not None:
+                    vid = payload["version_id"]
+                    # One conditional write. A newer edit, another recovery or
+                    # switching current version must win against this job.
+                    saved = bool(DBConnect().get_db().tailoring_records.update_one(
+                        {"record_id": payload["recover_record_id"], "user_email": payload["user_email"],
+                         "current_version_id": vid,
+                         "ats_scores": {"$eq": payload.get("previous_record_score")},
+                         "versions": {"$elemMatch": {"version_id": vid,
+                                       "ats_scores": {"$eq": payload.get("previous_version_score")}}}},
+                        {"$set": {"ats_scores": scores, "versions.$.ats_scores": scores,
+                                  "ats_scored_at": datetime.now(timezone.utc)}},
+                    ).matched_count)
+                svc.complete_job(job_id, {"ats_scores": scores, "saved": saved})
             else:
-                result = _run_score(payload)
-            svc.complete_job(job_id, {"ats_scores": result})
+                result = _score_document(svc, payload)
+                svc.complete_job(job_id, {"ats_scores": result})
 
         elif job_type == "job_search":
             from services.job_service import get_job_service

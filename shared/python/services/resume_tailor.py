@@ -216,6 +216,9 @@ class ResumeTailor:
         from services.tailoring_policy import enabled
         from services.resume_format import apply_preferences, normalize_preferences
         format_prefs = normalize_preferences(preferences)
+        if tailor_quality.enabled() and "page_length" not in format_prefs:
+            from services.resume_format import page_budget
+            format_prefs["page_length"] = "two" if page_budget(structured_resume) == 2 else "one"
         if enabled():
             from services.tailoring_pipeline import run
             return apply_preferences(
@@ -240,6 +243,10 @@ class ResumeTailor:
         # --- Keyword strategy (deterministic gap analysis, pre-AI) ---
         gap = KeywordGapEngine().analyze(structured_resume, jd_analysis)
         keyword_context = self._build_keyword_context(gap)
+        if tailor_quality.enabled():
+            evidence = tailor_quality.source_evidence(structured_resume, jd_analysis)
+            if evidence:
+                keyword_context += "\n" + prompt_json({"source_evidence": evidence})
 
         # --- Cross-user ATS market signal (Part B3) — strategy hint only ---
         if USE_ATS_MARKET_SIGNALS:
@@ -697,6 +704,7 @@ class ResumeTailor:
         if tailor_quality.enabled():
             prompt = _revision_data(
                 original_payload, current_payload, jd_json, user_feedback=user_feedback,
+                source_evidence=prompt_json(tailor_quality.source_evidence(structured_resume, jd_analysis)),
             )
         else:
             prompt = (

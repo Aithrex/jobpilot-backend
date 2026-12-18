@@ -121,6 +121,10 @@ def test_slow_optional_call_keeps_validated_draft(stage, worker, monkeypatch, mo
             assert result["match_gaps"]["incomplete"] is True
         record = mock_db.tailoring_records.find_one({"record_id": job["result"]["record_id"]})
         assert record["tailored_resume"]["summary"] == BASE["summary"]
+        scores = job["result"]["ats_scores"]
+        assert scores == record["ats_scores"] == record["versions"][0]["ats_scores"]
+        assert isinstance(scores["overall"], int)
+        assert scores["ats_before"]["version"] == scores["ats"]["version"]
     finally:
         release.set()
 

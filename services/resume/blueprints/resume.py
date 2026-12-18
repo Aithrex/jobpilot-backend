@@ -482,6 +482,47 @@ def ats_scores():
     tailored = data.get("tailored_resume")
     jd_analysis = data.get("jd_analysis")
 
+    # Recover a missing score from the saved revision, never from client text.
+    if "recover_record_id" in data:
+        from services import assessment_service, tailoring_pipeline
+        from services.resume_service import get_resume_service, ResumeService
+
+        owner = get_jwt_identity()
+        rid, vid = data.get("recover_record_id"), data.get("version_id")
+        if not all(isinstance(v, str) and v.strip() for v in (rid, vid)):
+            return jsonify({"error": "Record and version are required."}), 400
+        record = DBConnect().get_db().tailoring_records.find_one(
+            {"record_id": rid, "user_email": owner})
+        if record is None:
+            return jsonify({"error": "Record not found"}), 404
+        version = find_version(record.get("versions") or [], vid)
+        def retryable(scores):
+            return scores is None or (
+                isinstance(scores, dict) and scores.get("overall") is None
+                and scores.get("overall_unavailable") is True
+                and scores.get("schema_version") not in (3, 4)
+                and scores.get("assessment_version") != "assessment-v2"
+            )
+
+        if (not version or record.get("current_version_id") != vid
+                or not retryable(record.get("ats_scores")) or not retryable(version.get("ats_scores"))):
+            return jsonify({"error": "The current version or its score changed. Refresh history."}), 409
+        tailored = version.get("tailored_resume")
+        jd_analysis = record.get("jd_analysis")
+        if not tailored or not jd_analysis:
+            return jsonify({"error": "Missing resume or job details."}), 400
+        if assessment_service.enabled() or tailoring_pipeline.is_result(tailored):
+            return jsonify({"error": "This revision uses a separate document assessment."}), 409
+        payload = {
+            "recover_record_id": rid, "version_id": vid, "user_email": owner,
+            "tailored_resume": tailored, "jd_analysis": jd_analysis,
+            "previous_record_score": record.get("ats_scores"),
+            "previous_version_score": version.get("ats_scores"),
+        }
+        job_id = get_resume_service().create_job("ats_scores", payload, user_email=owner)
+        ResumeService.invoke_async(job_id, "ats_scores", payload)
+        return jsonify({"job_id": job_id}), 202
+
     if not tailored or not isinstance(tailored, dict):
         return jsonify({"error": "tailored_resume is required"}), 400
     if not jd_analysis or not isinstance(jd_analysis, dict):
@@ -1058,7 +1099,7 @@ def list_tailoring_records():
                     if isinstance(scores, dict):
                         scored["ats_scores"] = {
                             key: scores[key]
-                            for key in ("overall", "schema_version", "assessment_version", "assessment_id")
+                            for key in ("overall", "overall_unavailable", "schema_version", "assessment_version", "assessment_id")
                             if key in scores
                         }
             if paginated:
@@ -1215,6 +1256,9 @@ def save_version(record_id):
         }
         if set_current:
             update["$set"]["current_version_id"] = version["version_id"]
+            # List views and the active revision must describe the same score.
+            update["$set"]["ats_scores"] = version.get("ats_scores")
+            update["$set"]["ats_scored_at"] = datetime.utcnow() if version.get("ats_scores") else None
             if assessment_id:
                 update["$set"]["current_assessment_id"] = assessment_id
         saved = db.tailoring_records.update_one(
@@ -1257,11 +1301,14 @@ def set_current_version(record_id):
         if not record:
             return jsonify({"error": "Record not found"}), 404
         versions, _ = ensure_versions(record)
-        if not find_version(versions, version_id):
+        chosen = find_version(versions, version_id)
+        if not chosen:
             return jsonify({"error": "Version not found"}), 404
         db.tailoring_records.update_one(
             {"record_id": record_id, "user_email": user_email},
-            {"$set": {"current_version_id": version_id, "updated_at": datetime.utcnow()}},
+            {"$set": {"current_version_id": version_id, "updated_at": datetime.utcnow(),
+                      "ats_scores": chosen.get("ats_scores"),
+                      "ats_scored_at": chosen.get("created_at") if chosen.get("ats_scores") else None}},
         )
         return jsonify({"current_version_id": version_id}), 200
     except Exception as e:

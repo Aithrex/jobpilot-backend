@@ -108,6 +108,10 @@ def layout_overrides(prefs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """LayoutSpec field overrides for these preferences ({} = the default spec)."""
     p = prefs or {}
     over: Dict[str, Any] = {}
+    # With an explicit one-page budget, use almost all the area inside
+    # the print margins. Sparse documents still keep the no-padding rule.
+    if _clean(p.get("page_length"), PAGE_LENGTHS) == "one":
+        over.update(target_fill=0.98, max_fill=0.99)
     if _clean(p.get("density"), DENSITIES) == "comfortable":
         over.update(COMFORTABLE)
     accent = _clean(p.get("accent"), set(ACCENTS))

@@ -2,8 +2,8 @@
 
 What it is for
 --------------
-After tailoring, the person sees ONE number: how well an applicant tracking
-system plus a recruiter's first screen would rank this resume for this job.
+After tailoring, the person sees one estimate of fit against the job's
+published criteria. It cannot predict an employer's decision or cutoff.
 It is computed here, in plain Python, from the structured resume, the analysed
 job description and (when there is one) the rendered PDF's parse check. No
 model call, so it costs nothing and gives the same answer every time.
@@ -29,14 +29,14 @@ must-have proven in experience.
 
 Components (100)
 ----------------
-  must_have    30  required skills, by evidence tier
+  must_have    36  required skills, by evidence tier
   nice_to_have 12  preferred skills (8) + job duties echoed in bullets (4)
-  title        12  held job title in the same family and level
+  title        10  held job title in the same family and level
   years        10  months in relevant roles, overlaps merged, vs years asked
   education     8  required degree (6) + required certifications (2)
   impact       10  results in bullets, action verbs, length, no filler
-  readable     10  contact details, dated roles, standard sections, PDF text
-  first_look    8  what a recruiter sees in the first seconds
+  readable      8  contact details, dated roles, standard sections, PDF text
+  first_look    6  what a recruiter sees in the first seconds
 
 Deductions (at most -15): a job term repeated over and over, a sentence copied
 from the posting, an overlong skills list, must-haves that are only listed.
@@ -50,7 +50,7 @@ import re
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-ATS_SCORE_VERSION = "ats-1.0"
+ATS_SCORE_VERSION = "ats-1.1"
 
 COMPONENT_MAX = {
     "must_have": 36,
@@ -90,6 +90,10 @@ STALE_FACTOR = 0.7
 # A bullet naming this many job skills is a list wearing a bullet's clothes,
 # and so is one with a comma list of three or more of them.
 DUMP_TERMS = 5
+_LIST_WORDS = frozenset(
+    "and or with using used use of in tech stack technologies technology tools skills languages "
+    "frameworks proficient proficiency experience expertise knowledge".split()
+)
 _COMMA_LIST = re.compile(r"(?:[\w+#./&-]+(?:\s[\w+#./&-]+)?\s*,\s*){2,}(?:(?:and|or|&)\s+)?[\w+#./&-]+(?:\s[\w+#./&-]+)?")
 # A result in one bullet proves at most this many skills.
 RESULT_SKILLS_PER_BULLET = 2
@@ -593,6 +597,40 @@ def _newest_first(roles: List[Dict[str, Any]], today: date) -> List[Dict[str, An
 
 # ── evidence for each skill ──────────────────────────────────────────────
 
+def _bare_skill_list(text: str, hits: List[Tuple[int, str]]) -> bool:
+    """Catch even a list split across one- or two-skill bullets.
+
+    Require a word beyond the skill names, list labels and numbers. An action
+    as short as "Deployed Docker" suffices. Match aliases with the same
+    registry as _locate, including short names such as SQL, R and Go.
+    """
+    from services.requirement_matcher import accepted_aliases
+
+    def words(line: str) -> set:
+        return set(re.findall(r"[^\W\d_]+", line.casefold()))
+
+    folded = text.casefold()
+    remaining = words(folded) - _LIST_WORDS
+    for _, term in hits:
+        remaining.difference_update(words(term))
+    if remaining:
+        for _, term in hits:
+            for alias in accepted_aliases(term):
+                if alias.casefold() in folded:
+                    remaining.difference_update(words(alias))
+    return not remaining
+
+
+def _job_evidence(resume: Dict[str, Any], jd: Dict[str, Any], terms: Dict[str, Any],
+                  today: date) -> Dict[str, Any]:
+    """Share posting and evidence rules across ranking and scoring normalized inputs."""
+    duties = jd["responsibilities"]
+    posting = set(_shingles(" ".join(duties + jd["qualifications"]), 5))
+    skills = list(dict.fromkeys(terms["required"] + terms["preferred"]))
+    ev = _evidence(resume, skills, posting, today, duties=[set(_content_words(d)) for d in duties])
+    return {**ev, "posting": posting}
+
+
 def _evidence(resume: Dict[str, Any], terms: List[str], posting: set, today: date,
               duties: Optional[List[set]] = None) -> Dict[str, Any]:
     """For every job skill, the strongest place the resume shows it, and the
@@ -631,7 +669,8 @@ def _evidence(resume: Dict[str, Any], terms: List[str], posting: set, today: dat
         other = len(_content_words(text)) - len(hits)
         listed_run = any(sum(1 for t in terms if _match(run.group(0), t)) >= 3
                          for run in _COMMA_LIST.finditer(text))
-        if len(hits) >= DUMP_TERMS or listed_run or (len(hits) >= 3 and other < 4):
+        if (len(hits) >= DUMP_TERMS or listed_run or (len(hits) >= 3 and other < 4)
+                or _bare_skill_list(text, hits)):
             dumps.append(text)
             for _, t in hits:
                 offer(t, "listed", "a list of skills in a bullet")
@@ -695,7 +734,8 @@ def _relevant_months(roles: List[Dict[str, Any]], job_title: str, today: date) -
     return months_full + 0.5 * max(0, months_all - months_full), float(months_all)
 
 
-def _impact(resume: Dict[str, Any], roles: List[Dict[str, Any]]) -> Tuple[float, Dict[str, Any]]:
+def _impact(resume: Dict[str, Any], roles: List[Dict[str, Any]],
+            excluded: set) -> Tuple[float, Dict[str, Any]]:
     bullets: List[Tuple[str, float]] = []
     for i, e in enumerate(roles):
         bullets += [(b, 2.0 if i == 0 else 1.0) for b in _bullets_of(e)]
@@ -704,6 +744,10 @@ def _impact(resume: Dict[str, Any], roles: List[Dict[str, Any]]) -> Tuple[float,
     if not bullets:
         return 0.0, {"bullets": 0}
     total = sum(w for _, w in bullets)
+    # Keep the full denominator. Otherwise hiding a weak line inside a
+    # skills list could increase the share of good lines and the score.
+    count = len(bullets)
+    bullets = [(b, w) for b, w in bullets if b not in excluded]
 
     def share(pred) -> float:
         return sum(w for b, w in bullets if pred(b)) / total
@@ -716,9 +760,10 @@ def _impact(resume: Dict[str, Any], roles: List[Dict[str, Any]]) -> Tuple[float,
     verb = share(strong_verb)
     sized = share(lambda b: 8 <= len(b.split()) <= 35)
     filler = share(lambda b: bool(_WEAK_OPENERS.search(b) or _FIRST_PERSON.search(b)))
+    eligible = sum(w for _, w in bullets) / total
     points = (4.0 * min(1.0, with_result / 0.5) + 2.0 * min(1.0, verb / 0.8)
-              + 2.0 * min(1.0, sized / 0.85) + 2.0 * max(0.0, 1.0 - filler / 0.25))
-    return points, {"bullets": len(bullets), "with_result": round(with_result, 2),
+              + 2.0 * min(1.0, sized / 0.85) + 2.0 * max(0.0, eligible - filler / 0.25))
+    return points, {"bullets": count, "excluded": count - len(bullets), "with_result": round(with_result, 2),
                     "action_verbs": round(verb, 2), "well_sized": round(sized, 2),
                     "filler": round(filler, 2)}
 
@@ -787,12 +832,10 @@ def score(resume: Any, jd: Any, *, pdf_check: Optional[Dict[str, Any]] = None,
         # Nothing the job asks for could be read: say so, never invent a number.
         return _unscored("We could not read what this job asks for.")
 
-    posting = set(_shingles(" ".join(duties + jd["qualifications"]), 5))
     required_terms = terms["required"] or terms["preferred"]
     preferred_terms = terms["preferred"] if terms["required"] else []
-    duty_words = [set(_content_words(d)) for d in duties]
-    ev = _evidence(resume, required_terms + [t for t in preferred_terms if t not in required_terms], posting, today,
-                   duties=duty_words)
+    ev = _job_evidence(resume, jd, terms, today)
+    posting = ev["posting"]
     best = ev["best"]
     roles = _newest_first(resume["experience"], today)
     components: Dict[str, float] = {}
@@ -816,9 +859,9 @@ def score(resume: Any, jd: Any, *, pdf_check: Optional[Dict[str, Any]] = None,
     # Nice-to-have skills and duties (copied lines never count).
     preferred = [(t, best[t]) for t in preferred_terms]
     pref_points = (8.0 * sum(e["credit"] for _, e in preferred) / len(preferred)) if preferred else 8.0 * mean
-    copied_set = set(ev["copied"]) | set(ev["echoes"])
+    excluded = set(ev["copied"]) | set(ev["echoes"]) | set(ev["dumps"])
     bullet_words = [set(_content_words(b)) for e in roles + resume["projects"]
-                    for b in _bullets_of(e) if b not in copied_set]
+                    for b in _bullets_of(e) if b not in excluded]
     covered = 0
     for duty in duties:
         want = set(_content_words(duty))
@@ -882,9 +925,11 @@ def score(resume: Any, jd: Any, *, pdf_check: Optional[Dict[str, Any]] = None,
         f", {len(certs_have)} of {len(cert_terms)} certifications" if cert_terms else "")
 
     # Impact.
-    components["impact"], impact_detail = _impact(resume, roles)
-    notes["impact"] = (f"{round(100 * impact_detail.get('with_result', 0))}% of bullets show a result"
+    components["impact"], impact_detail = _impact(resume, roles, excluded)
+    notes["impact"] = (f"{round(100 * impact_detail.get('with_result', 0))}% of weighted bullets show a result"
                        if impact_detail.get("bullets") else "No bullets to read")
+    if impact_detail.get("excluded"):
+        notes["impact"] += f". Bullets excluded as skill lists or posting language: {impact_detail['excluded']}."
 
     # Readable by an ATS.
     components["readable"], read_problems, read_cap = _readable(resume, pdf_check, render_error, today)
@@ -948,7 +993,9 @@ def score(resume: Any, jd: Any, *, pdf_check: Optional[Dict[str, Any]] = None,
     years_met = not need or have >= need
     elite = bool(required) and len(proven) >= 0.9 * len(required) and len(with_result) >= 0.6 * len(required)
     if not (elite and years_met and degree_met and not deductions and not terms["thin"]):
-        caps.append({"key": "top_band", "limit": 89, "reason": "90 and up needs every must-have shown with a result."})
+        caps.append({"key": "top_band", "limit": 89,
+                     "reason": "90+ requires evidence for 90% of must-haves, results for 60%, "
+                               "meeting required years and degree, no deductions and a detailed posting."})
     limit = min([c["limit"] for c in caps] or [100])
     final = int(round(max(0.0, min(float(limit), raw))))
     band_key, band_label = band_of(final)

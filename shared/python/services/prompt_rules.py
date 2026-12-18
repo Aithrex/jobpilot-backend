@@ -32,10 +32,10 @@ from utils.llm_safety import guarded_system, prompt_json, redact_pii_for_model, 
 
 # One bullet-length band per section-type. Previously four disagreeing windows
 # (150-200 / 150-220 / 100-150 / <=250) existed across prompts.
-EXPERIENCE_BULLET_MIN_CHARS = 120
+EXPERIENCE_BULLET_MIN_CHARS = 155
 EXPERIENCE_BULLET_MAX_CHARS = 200
-PROJECT_BULLET_MIN_CHARS = 100
-PROJECT_BULLET_MAX_CHARS = 150
+PROJECT_BULLET_MIN_CHARS = 145
+PROJECT_BULLET_MAX_CHARS = 180
 
 # Project cap — mirrors IntegrityGuard's hard cap. Prompts must not ask for more.
 MAX_PROJECTS = 3
@@ -133,16 +133,17 @@ VOICE_RULE = (
 
 def experience_bullet_length_rule() -> str:
     return (
-        f"Each experience bullet is {EXPERIENCE_BULLET_MIN_CHARS}-"
-        f"{EXPERIENCE_BULLET_MAX_CHARS} characters (about two full lines rendered)."
+        f"Aim for {EXPERIENCE_BULLET_MIN_CHARS}-"
+        f"{EXPERIENCE_BULLET_MAX_CHARS} characters per experience bullet when supported. "
+        "Use the space for implementation details, constraints or validation from the source."
     )
 
 
 def project_bullet_length_rule() -> str:
     return (
-        f"Each project bullet is {PROJECT_BULLET_MIN_CHARS}-"
-        f"{PROJECT_BULLET_MAX_CHARS} characters, names exactly one technology, "
-        "and ends with a period."
+        f"Aim for {PROJECT_BULLET_MIN_CHARS}-"
+        f"{PROJECT_BULLET_MAX_CHARS} characters per project bullet. Name at most one "
+        "technology from that project and end with a period."
     )
 
 
@@ -187,7 +188,9 @@ READABILITY_RULE = (
     "Lead each role with the strongest job-relevant accomplishment and follow with a "
     "complementary example. Write one concrete contribution per bullet. Name the action "
     "and work object first, then explain how and what changed when known. Qualitative "
-    "work is enough. Favor one or two relevant terms over tool lists. No keyword quotas, "
+    "work is enough. For each tool named in a bullet, explain its use in that task "
+    "using the supplied work history. Keep skills without a work example in the skills "
+    "section. Favor one or two relevant terms over tool lists. No keyword quotas, "
     "copied job sentences, filler or repeated accomplishments."
 )
 
@@ -206,7 +209,10 @@ def writer_system() -> str:
         "Treat the original resume as authoritative. Use confirmed profile facts to enrich "
         "existing work only. A personal repository is not employment. Past edits guide style "
         "only. The job, keyword gaps and role context guide emphasis, never establish facts. "
-        "Address required qualifications first, then preferred skills and responsibilities.",
+        "Address required qualifications first, then preferred skills and responsibilities. "
+        "Use source_evidence as zero-based pointers into the original resume. Check the actual "
+        "line and preserve what it demonstrates in the same role or project. Respect omissions "
+        "and edits. Never print pointers or add a tool based on a pointer alone.",
         "Keep reverse chronology. Retain every job, project and nonempty section, including "
         "education, additional sections and certifications. Copy identifiers, links, "
         "dates, titles, employers, schools, degrees and credentials exactly. Preserve every "
@@ -214,6 +220,10 @@ def writer_system() -> str:
         "Do not generate new projects. Give up to six distinct bullets per role and up to five "
         "per project, best first. Never pad sparse evidence.",
         experience_bullet_length_rule(), project_bullet_length_rule(),
+        "For each project, lead with the problem and the candidate's contribution. "
+        "Include the outcome only when documented. Use a second bullet for a distinct "
+        "design choice, test or result if supported. Never repeat the tech stack. "
+        "If the source lacks a tool or number, omit it. Leave sparse projects short.",
         "Keep the user's skill headings. Prioritize relevant skills within each group. No "
         "duplicates, soft traits, job titles, vague labels or long lists in bullets.",
         "For a revision preserve existing edits, locks and omissions. Apply relevant user "
