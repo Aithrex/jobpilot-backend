@@ -1,5 +1,28 @@
 # Browser Radar (`radar-1`, `radar-2`, `radar-3`)
 
+## Sharing a public job link
+
+The website and extension popups send a signed-in `POST /api/jobs/share` with only
+`{"url":"https://careers.example.org/jobs/12345"}`. The service checks Radar
+permissions and ingest mode, removes tracking before dispatch, and allows 20
+submissions per account per hour. A 202 response contains `job_id`. Poll the
+owner-scoped `GET /api/resume/job/<id>` for `result.status`.
+
+* `already_listed` identifies an active posting by board and requisition or an
+  exact canonical job URL. A matching title alone never combines two jobs.
+* `checking` means another worker holds a short lease for the same job.
+* `added` requires an exact match in a listing fetched from a configured employer
+  board. The server never requests an address supplied in a share. The normal
+  age, closure and inventory checks still apply.
+* `pending` saves a private link in the staging collection. The scheduler checks
+  up to 50 due links every 15 minutes, first after an hour and then every 12 hours.
+  Unknown boards need a registry entry or a matching crawl before resolution.
+  Pending links expire 30 days after the last submission. They cannot contribute
+  to the independent browser report count.
+* `unsupported` and `unavailable` leave inventory unchanged.
+
+## Browser reports
+
 **Status:** built 2026-11-19; writes are ON by default for contributor
 accounts (the owner's call, 2026-11-19). Code:
 `shared/python/services/browser_radar_service.py`, routes in

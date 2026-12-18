@@ -1,5 +1,5 @@
 """An account that is not trusted cannot decide alone what other people see."""
-import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -46,7 +46,7 @@ def post(title="Backend Engineer", place="US, CA, Santa Clara", path="JR1"):
 def send(email, p=None, body=None):
     p = p or post()
     details = [{"externalPath": p["externalPath"], "jobPostingInfo": {"jobDescription": body}}] if body else []
-    out = radar.ingest_batch(email, {"batch_id": f"batch-{time.monotonic_ns()}", "boards": [
+    out = radar.ingest_batch(email, {"batch_id": f"batch-{uuid.uuid4().hex}", "boards": [
         {"tenant": "acme", "wd_host": "wd5", "site": "External", "domain": "myworkdayjobs.com",
          "search_text": "x", "postings": [p], "details": details}]}, now=NOW)
     return out["postings"]

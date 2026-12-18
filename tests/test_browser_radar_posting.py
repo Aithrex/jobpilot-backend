@@ -952,6 +952,166 @@ def _call(app, email, path, json=None, data=None):
     return app.test_client().post(path, **kwargs)
 
 
+class TestPublicJobShare:
+    path = "/api/jobs/share"
+
+    @pytest.mark.parametrize("url,vendor,raw_id,apply_url", POSTING_URLS)
+    def test_sharing_preserves_vendor_identity(self, db, url, vendor, raw_id, apply_url):
+        from services import job_share
+        got = posting.resolve(posting.clean_url(job_share.clean_link(url)))
+        assert (got["vendor"], got["raw_id"]) == (vendor, raw_id)
+        assert got["apply_url"].rstrip("/") == apply_url.rstrip("/")
+
+    @pytest.mark.parametrize("url", [
+        "https://mail.example.org/inbox/123456", "https://bank.example.org/statement?id=123456",
+        "http://localhost/jobs/12345", "https://user:pass@jobs.example.org/jobs/12345",
+        "https://example.org:1234/jobs/12345", "https://example.org/jobs/12345/confirmation",
+        "https://example.org/jobs/12345/%2561pplications/556",
+        "https://example.org/jobs/12345?access_token=abc", "https://example.org/jobs/12345?jobid=11&jobid=12",
+        "https://example.org/jobs/12345/apply", "https://example.org/jobs/12345?candidateId=xyz",
+        "https://example.org/jobs/12345/%2e%2e/private", "https://example.org/jobs/12345?email=a@b.com",
+    ])
+    def test_private_urls_are_refused_before_dispatch(self, db, app, url):
+        assert _call(app, A, self.path, json={"url": url}).status_code == 400
+
+    def test_route_and_worker_use_only_the_public_link(self, db, app, monkeypatch):
+        from services import resume_service as rs
+        assert app.test_client().post(self.path, json={"url": GH_URL}).status_code == 401
+        assert _call(app, A, self.path, json={"url": GH_URL, "notes": "private"}).status_code == 400
+        calls = []
+        monkeypatch.setattr(rs.ResumeService, "invoke_async", staticmethod(lambda *args: calls.append(args)))
+        monkeypatch.setattr(w, "list_member", lambda member, **kw: [])
+        response = _call(app, A, self.path, json={"url": GH_URL})
+        assert response.status_code == 202
+        jid, kind, payload = calls[0]
+        assert response.get_json() == {"job_id": jid}
+        assert payload == {"url": GH_APPLY, "user_email": A}
+        rs._process_job(jid, kind, payload)
+        svc = rs.get_resume_service()
+        assert svc.get_job(jid, user_email=B) is None
+        assert svc.get_job(jid, user_email=A)["result"]["status"] == "pending"
+        assert db.job_postings.count_documents({}) == 0
+        assert db[radar.STAGED].find_one()["url"] == GH_APPLY
+
+    def test_employer_api_verification_and_branded_link_dedupe(self, db, monkeypatch):
+        from services import job_share
+        monkeypatch.setattr(w, "USE_PROVIDERS", False)
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
+        requested = []
+        branded = "https://careers.example.org/jobs?gh_jid=8945798002"
+
+        def listing(source, url, policy, **kwargs):
+            requested.append(url)
+            return {"jobs": [{"id": 8945798002, "title": "Engineer", "absolute_url": branded,
+                              "first_published": NOW.isoformat(), "location": {"name": "Boston, MA"},
+                              "content": "<p>Develop scalable services.</p>" * 100}]}
+
+        monkeypatch.setattr(w, "http_get_json", listing)
+        assert job_share.process(A, GH_URL, now=NOW)["status"] == "added"
+        assert job_share.process(B, branded + "&utm_campaign=test", now=NOW)["status"] == "already_listed"
+        assert job_share.process(B, branded.replace("8002", "8003"), now=NOW)["status"] == "pending"
+        assert requested == ["https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true"]
+        assert db.job_postings.count_documents({}) == 1
+
+    def test_share_limit_is_per_user_and_scheduler_respects_ingest_switch(self, db, app, monkeypatch):
+        from services import job_share, scheduled_jobs
+        for _ in range(20):
+            job_share.prepare(A, {"url": GH_URL})
+        assert _call(app, A, self.path, json={"url": GH_URL}).status_code == 429
+        assert job_share.prepare(B, {"url": GH_URL})["url"] == GH_APPLY
+        monkeypatch.setenv("BROWSER_RADAR_INGEST", "off")
+        assert scheduled_jobs.dispatch_scheduled("shared_job_check") == {
+            "job": "shared_job_check", "result": {"checked": 0, "resolved": 0}}
+
+    def test_shared_inventory_and_requisition_boundaries(self, db, monkeypatch):
+        from services import job_share
+        monkeypatch.delenv("BROWSER_RADAR_CONTRIBUTORS", raising=False)
+        other = _career("greenhouse", "second", "Acme Corp")
+        monkeypatch.setitem(REGISTRY, w.SOURCE_CAREER, [CAREER[0], other])
+        calls = []
+
+        def board(member, **kwargs):
+            calls.append(member["slug"])
+            return [w._listing_row(member, rid, title="Engineer", posted_at=NOW, location="Boston",
+                                   url=f"https://job-boards.greenhouse.io/{member['slug']}/jobs/{rid}",
+                                   description="Develop scalable services. " * 100)
+                    for rid in ("8945798002", "8945798003")]
+
+        monkeypatch.setattr(w, "list_member", board)
+        assert job_share.process(A, GH_URL, now=NOW)["status"] == "added"
+        assert job_share.process(B, GH_APPLY.replace("job-boards", "boards") + "/#apply", now=NOW)["status"] == "already_listed"
+        assert calls == ["acme"]
+        assert job_share.process(A, GH_APPLY.replace("8002", "8003"), now=NOW)["status"] == "added"
+        assert job_share.process(A, GH_APPLY.replace("acme", "second"), now=NOW)["status"] == "added"
+        rows = list(db.job_postings.find({}))
+        assert len(rows) == 3 and all(r["status"] == "active" and r["title_raw"] == "Engineer" for r in rows)
+        assert A not in str(rows) and B not in str(rows)
+
+    def test_pending_is_idempotent_and_never_publishes_unverified_links(self, db, monkeypatch):
+        from services import job_share
+        monkeypatch.setattr(w, "list_member", lambda *a, **kw: pytest.fail("unknown host fetched"))
+        for url in (SITE_URL, SITE_URL.split("?")[0] + "/?utm_medium=social"):
+            assert job_share.process(A, url, now=NOW)["status"] == "pending"
+        assert db[radar.STAGED].count_documents({}) == 1
+        assert job_share.process(B, "https://example.org/jobs", now=NOW)["status"] == "unsupported"
+        assert job_share.process(B, "https://example.org/careers?gh_jid=123", now=NOW)["status"] == "pending"
+        assert job_share.process(B, "https://example.org/careers?gh_jid=124", now=NOW)["status"] == "pending"
+        assert db[radar.STAGED].count_documents({}) == 3
+        assert db.job_postings.count_documents({}) == 0
+
+    def test_concurrent_share_runs_only_one_board_check(self, db, monkeypatch):
+        from services import job_share
+        from concurrent.futures import ThreadPoolExecutor
+        started, release = threading.Event(), threading.Event()
+
+        def read(*args, **kwargs):
+            started.set()
+            assert release.wait(5)
+            return []
+
+        monkeypatch.setattr(w, "list_member", read)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(job_share.process, A, GH_URL, now=NOW)
+            assert started.wait(5)
+            try:
+                assert job_share.process(B, GH_APPLY, now=NOW)["status"] == "checking"
+            finally:
+                release.set()
+            assert first.result()["status"] == "pending"
+
+    def test_pending_recheck_uses_registry_and_expires_without_fresh_reports(self, db, monkeypatch):
+        from services import job_share
+        monkeypatch.setattr(w, "list_member", lambda *a, **kw: [])
+        assert job_share.process(A, GH_URL, now=NOW)["status"] == "pending"
+        expiry = db[radar.STAGED].find_one()["expire_at"]
+        assert job_share.retry_pending(now=NOW)["checked"] == 0
+        assert job_share.retry_pending(now=NOW + timedelta(hours=2))["checked"] == 1
+        assert db[radar.STAGED].find_one()["expire_at"] == expiry
+        row = w._listing_row(CAREER[0], "8945798002", title="Engineer", posted_at=NOW,
+                             location="Boston", url=GH_APPLY, description="Build services. " * 200)
+        monkeypatch.setattr(w, "list_member", lambda *a, **kw: [row])
+        assert job_share.retry_pending(now=NOW + timedelta(days=1))["resolved"] == 1
+        assert not db[radar.STAGED].find_one()
+        assert db.job_postings.count_documents({"status": "active"}) == 1
+
+    def test_duplicate_fallback_does_not_promote_a_different_requisition(self, db, monkeypatch):
+        from services import job_share
+        row = w._listing_row(CAREER[0], "8945798003", title="Engineer", posted_at=NOW,
+                             location="Boston", url=GH_APPLY, description=BODY_HTML)
+        monkeypatch.setattr(w, "list_member", lambda *a, **kw: [row])
+        assert job_share.process(A, GH_URL, now=NOW)["status"] == "pending"
+        assert not db.job_postings.find_one()
+
+    def test_confirmed_closed_never_reopens_and_dry_run_never_dispatches(self, db, app, monkeypatch):
+        from services import job_share
+        _send()
+        db.job_postings.update_one({}, {"$set": {"status": "closed", "closed_reason": "link-dead"}})
+        assert job_share.process(A, GH_URL, now=NOW)["status"] == "unavailable"
+        monkeypatch.setenv("BROWSER_RADAR_INGEST", "dry_run")
+        assert _call(app, A, self.path, json={"url": GH_URL}).status_code == 409
+        assert db.job_postings.find_one()["status"] == "closed"
+
+
 class TestRoutes:
     def test_the_lookup_route_shape(self, db, app):
         r = _call(app, A, LOOKUP, json={"url": GH_URL})
