@@ -7,6 +7,7 @@ the pdf parseability check is patched where a clean parse is needed. No Mongo.
 """
 import pytest
 
+from services.ats_score import ATS_SCORE_VERSION
 from services.resume_scorer import ResumeScorer
 
 
@@ -130,7 +131,7 @@ def test_hybrid_shape_is_internal_coverage(monkeypatch, fake_review):
 def test_overall_is_the_ats_score_and_coverage_is_kept(monkeypatch, fake_review):
     patch_pdf_check(monkeypatch, score=100)
     r = ResumeScorer().score(RESUME, JD, pdf_bytes=b"%PDF-fake")
-    assert r["overall"] == r["ats"]["score"] and r["ats"]["version"] == "ats-1.0"
+    assert r["overall"] == r["ats"]["score"] and r["ats"]["version"] == ATS_SCORE_VERSION
     assert r["skills_alignment"] == 100, "coverage is still reported beside the score"
     assert r["coverage_denominator"] == 3  # Python, AWS, Docker
     assert r["suggestions"][:len(r["ats"]["fixes"])] == r["ats"]["fixes"]

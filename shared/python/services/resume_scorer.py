@@ -92,6 +92,7 @@ class ResumeScorer:
         render_error: str | None = None,
         page_outcome: str | None = None,
         source_resume: Dict[str, Any] | None = None,
+        *, local_only: bool = False,
     ) -> Dict[str, Any]:
         """Run full hybrid scoring pipeline. Returns validated ATS scores dict.
 
@@ -136,7 +137,7 @@ class ResumeScorer:
         # suggestions; the ATS score below needs neither. Off unless asked for.
         ai = {}
         from services import tailor_quality
-        if not tailor_quality.enabled() and _ai_review_enabled():
+        if not local_only and not tailor_quality.enabled() and _ai_review_enabled():
             try:
                 ai = self._ai_scores(tailored, jd_analysis, det_facts=det)
             except Exception as e:
@@ -156,6 +157,7 @@ class ResumeScorer:
             det.get("missing_keywords", [])
         )
 
+        from services import ats_score
         pdf_check = None
         if pdf_bytes:
             try:
@@ -167,30 +169,40 @@ class ResumeScorer:
                 combined["pdf_parseable_checks"] = pdf_check["checks"]
                 combined["pdf_parseable_warnings"] = pdf_check["warnings"]
             except Exception as e:
-                logger.warning("PDF parseability check failed: %s", e)
+                logger.warning("PDF parseability check failed: %s", type(e).__name__)
+                combined.update(pdf_parseable_score=None, format_score=None)
+                return self._unavailable(combined, "Could not check the PDF. Please retry.")
 
         # THE number (services/ats_score.py): strict, deterministic, explained.
         # `overall` carries it so every stored record and list reads one score;
         # requirement coverage stays available as `keyword_match`.
-        from services import ats_score
         try:
             ats = ats_score.score(tailored, jd_analysis, pdf_check=pdf_check, render_error=render_error)
             combined["ats"] = ats
             combined["score_version"] = ats["version"]
-            if ats["score"] is not None:
-                combined["overall"] = ats["score"]
-                combined["overall_unavailable"] = False
+            combined["overall"] = ats["score"]
+            combined["overall_unavailable"] = ats["score"] is None
             # Its next steps lead the suggestions list.
             combined["suggestions"] = list(dict.fromkeys(
                 list(ats.get("fixes") or []) + [x for x in combined.get("suggestions") or []
                                                  if x != "No suggestions available"]))[:8] \
                 or ["No suggestions available"]
-            if isinstance(source_resume, dict) and source_resume:
-                combined["ats_before"] = ats_score.compact(ats_score.score(source_resume, jd_analysis))
-        except Exception as e:  # pragma: no cover - the coverage number still stands
-            logger.warning("ATS score failed, keeping coverage as overall: %s", e)
+        except Exception as e:
+            logger.warning("ATS scoring unavailable: %s", type(e).__name__)
+            return self._unavailable(combined, "Could not calculate the ATS score. Please retry.")
 
+        if isinstance(source_resume, dict) and source_resume:
+            try:
+                combined["ats_before"] = ats_score.compact(ats_score.score(source_resume, jd_analysis))
+            except Exception as e:
+                logger.warning("Source comparison unavailable: %s", type(e).__name__)
         return combined
+
+    @staticmethod
+    def _unavailable(combined, reason):
+        from services import ats_score
+        return {**combined, "overall": None, "overall_unavailable": True,
+                "score_version": ats_score.ATS_SCORE_VERSION, "ats": ats_score._unscored(reason)}
 
     # ------------------------------------------------------------------
     # Deterministic scoring (pure Python, no AI)

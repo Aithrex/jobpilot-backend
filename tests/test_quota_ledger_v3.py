@@ -315,7 +315,7 @@ class TestWorkerPersistedRecord:
 
         payload = {
             "user_email": EMAIL,
-            "jd_analysis": {"job_title": "Backend Engineer"},
+            "jd_analysis": {"job_title": "Backend Engineer", "required_skills": ["Python"]},
             "quota_entry_id": entry_id,
         }
         job_id = svc.create_job("tailor", payload, user_email=EMAIL)
@@ -338,6 +338,10 @@ class TestWorkerPersistedRecord:
         assert len(record["versions"]) == 1
         assert record["versions"][0]["source"] == "initial"
         assert record["current_version_id"] == record["versions"][0]["version_id"]
+
+        scores = job["result"]["ats_scores"]
+        assert isinstance(scores["overall"], int) and "ats_before" in scores
+        assert scores == record["ats_scores"] == record["versions"][0]["ats_scores"]
 
         # Quota settled: reserved -> completed, linked to the record.
         entry = db.quota_ledger.find_one({"entry_id": entries[0]})
@@ -415,7 +419,7 @@ def _seed_record(db, n_versions, email=EMAIL):
     rid = str(_uuid.uuid4())
     db.tailoring_records.insert_one({
         "record_id": rid, "user_email": email,
-        "jd_analysis": {"job_title": "Role"},
+        "jd_analysis": {"job_title": "Role", "required_skills": ["Python", "SQL"]},
         "tailored_resume": versions[-1]["tailored_resume"],
         "versions": versions,
         "current_version_id": versions[-1]["version_id"],
@@ -426,6 +430,68 @@ def _seed_record(db, n_versions, email=EMAIL):
 
 
 class TestVersionBound:
+    @pytest.mark.parametrize("unavailable", [False, True])
+    def test_recover_saved_score_uses_owned_active_draft_only(self, db, resume_app, unavailable):
+        from services import resume_service as rs
+        rid = _seed_record(db, 2)
+        if unavailable:
+            failed = {"overall": None, "overall_unavailable": True, "score_version": "ats-1.1"}
+            db.tailoring_records.update_one({"record_id": rid}, {"$set": {
+                "ats_scores": failed, "versions.1.ats_scores": failed,
+            }})
+        record = db.tailoring_records.find_one({"record_id": rid})
+        version = record["current_version_id"]
+        client = resume_app.test_client()
+        path = "/api/resume/ats-scores"
+        data = {"recover_record_id": rid, "version_id": version}
+        assert client.post(path, json=data, headers=_headers(resume_app, "other@test.com")).status_code == 404
+        response = client.post(path, json=data, headers=_headers(resume_app))
+        assert response.status_code == 202
+        job_id = response.get_json()["job_id"]
+        payload = db.resume_jobs.find_one({"job_id": job_id})["payload"]
+        assert payload["tailored_resume"] == record["versions"][-1]["tailored_resume"]
+        rs._process_job(job_id, "ats_scores", payload)
+        result = db.resume_jobs.find_one({"job_id": job_id})["result"]
+        updated = db.tailoring_records.find_one({"record_id": rid})
+        assert result["saved"] and isinstance(result["ats_scores"]["overall"], int)
+        assert updated["ats_scores"] == updated["versions"][-1]["ats_scores"] == result["ats_scores"]
+        assert updated["versions"][0]["ats_scores"] is None
+        assert client.post(path, json=data, headers=_headers(resume_app)).status_code == 409
+        assert _counter_count(db) == 0
+
+    def test_recovery_cannot_score_a_different_current_version(self, db, resume_app):
+        from services import resume_service as rs
+        rid = _seed_record(db, 2)
+        record = db.tailoring_records.find_one({"record_id": rid})
+        data = {"recover_record_id": rid, "version_id": record["current_version_id"]}
+        response = resume_app.test_client().post("/api/resume/ats-scores", json=data,
+                                                   headers=_headers(resume_app))
+        job_id = response.get_json()["job_id"]
+        payload = db.resume_jobs.find_one({"job_id": job_id})["payload"]
+        db.tailoring_records.update_one({"record_id": rid}, {
+            "$set": {"current_version_id": record["versions"][0]["version_id"]}})
+        rs._process_job(job_id, "ats_scores", payload)
+        assert not db.resume_jobs.find_one({"job_id": job_id})["result"]["saved"]
+        assert not db.tailoring_records.find_one({"record_id": rid}).get("ats_scores")
+
+    def test_current_score_tracks_regeneration_and_restore(self, db, resume_app):
+        db.users.insert_one({"email": EMAIL, "plan": "free"})
+        rid = _seed_record(db, 1)
+        record = db.tailoring_records.find_one({"record_id": rid})
+        root = f"/api/resume/tailoring-records/{rid}"
+        client = resume_app.test_client()
+        scores = {"overall": 81}
+        resp = client.post(f"{root}/versions", headers=_headers(resume_app),
+                           json={"tailored_resume": _tailored("new"), "source": "regenerated",
+                                 "set_current": True, "ats_scores": scores})
+        assert resp.status_code == 201
+        updated = db.tailoring_records.find_one({"record_id": rid})
+        assert updated["ats_scores"] == updated["versions"][-1]["ats_scores"] == scores
+        resp = client.put(f"{root}/current-version", headers=_headers(resume_app),
+                          json={"version_id": record["current_version_id"]})
+        assert resp.status_code == 200
+        assert db.tailoring_records.find_one({"record_id": rid})["ats_scores"] is None
+
     def test_sixth_version_returns_409(self, db, resume_app):
         db.users.insert_one({"email": EMAIL, "plan": "free"})
         rid = _seed_record(db, 5)

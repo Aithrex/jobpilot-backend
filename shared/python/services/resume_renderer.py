@@ -324,7 +324,7 @@ _FLOOR_OTHER = 2
 class ResumeRenderer:
     """Generates PDF and DOCX from a structured (tailored) resume dict."""
 
-    RENDER_VERSION = "2026-09-08.1"  # section preservation; employer grouping
+    RENDER_VERSION = "2026-12-18.1"  # one-page type and spacing
 
     SKILLS_TITLES = (
         "Technical Skills",
@@ -833,6 +833,12 @@ class ResumeRenderer:
         """
         avail = self._AVAIL_H
         max_fills = {10.0: 0.78, 9.7: 0.88}
+        # Prefer a readable body over stretching short lines. Leave room
+        # for headings and let the measured layout choose a smaller tier
+        # when wrapping the larger type would consume the full page.
+        from services.resume_format import page_budget
+        if (tailored.get("tailoring_preferences") or {}).get("page_length") and page_budget(tailored) == 1:
+            max_fills = {10.0: 0.95, 9.7: 0.97}
         for tier in _UP_TIERS:
             height = self._measure_min(tailored, tier.body_pt, tier.lh, tier.lh_s)
             if height <= avail * max_fills[tier.body_pt]:

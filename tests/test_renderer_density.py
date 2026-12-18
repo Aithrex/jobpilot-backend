@@ -416,3 +416,27 @@ def test_skills_title_whitelist():
     pdf_junk, _ = r.generate_pdf(junk)
     text, _ = extract_pdf_text(pdf_junk)
     assert "TECHNICAL SKILLS" in text
+
+
+def test_one_page_tailoring_uses_available_space_without_losing_projects():
+    import io
+    from pypdf import PdfReader
+
+    doc = _resume(2, 6, 2, 2)
+    doc["tailoring_preferences"] = {"page_length": "one", "density": "compact"}
+    for i, project in enumerate(doc["projects"]):
+        project["bullets"] = [
+            f"Built a queue to retry failed imports for billing platform {i} and retained the original transaction IDs.",
+            f"Covered duplicate deliveries in integration tests for platform {i} to prevent repeated invoice updates.",
+        ]
+    data, layout = ResumeRenderer().generate_pdf(doc)
+    pdf = PdfReader(io.BytesIO(data))
+    assert len(pdf.pages) == layout.pages == 1 and not layout.dropped
+    text = " ".join(pdf.pages[0].extract_text().split())
+    for section in ("experience", "projects"):
+        for entry in doc[section]:
+            for line in entry["bullets"]:
+                assert line in text
+    assert layout.fill_ratio >= .97
+    assert layout.tier.body_pt >= 9.7
+    assert layout.stretch <= 1.20

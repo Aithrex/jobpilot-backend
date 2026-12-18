@@ -2,12 +2,44 @@
 from __future__ import annotations
 
 import os
+from datetime import date
 
-REVISION = "tailor-quality-v1"
+REVISION = "tailor-quality-v2"
 
 
 def enabled() -> bool:
     return os.getenv("TAILOR_QUALITY_ENABLED", "").strip().lower() in {"1", "true", "on"}
+
+
+def source_evidence(resume, jd):
+    """Point the writer to actual examples using the same exclusions as the scorer."""
+    from services import ats_score
+
+    job = ats_score._normalize_jd(jd)
+    terms = ats_score._job_terms(job)
+    target = terms["required"] or terms["preferred"]
+    if not target or len(target) + len(terms["preferred"]) > 100:
+        return {}
+    evidence = ats_score._job_evidence(ats_score._normalize_resume(resume), job, terms, date.today())
+    weak = set(evidence["dumps"] + evidence["copied"] + evidence["echoes"])
+    # One original address per term, no extra copies of personal resume text.
+    remaining = list(dict.fromkeys(target))
+    result = {}
+    for section in ("experience", "projects"):
+        for i, entry in enumerate(resume.get(section) or []):
+            lines = entry.get("bullets") if isinstance(entry, dict) else None
+            if not isinstance(lines, list):
+                continue
+            for j, text in enumerate(lines):
+                if not isinstance(text, str) or text.strip() in weak:
+                    continue
+                hits = [t for t in remaining if ats_score._match(text, t)]
+                if hits:
+                    result[f"{section}[{i}].bullets[{j}]"] = hits
+                    remaining = [t for t in remaining if t not in hits]
+                if not remaining or len(result) >= 16:
+                    return result
+    return result
 
 
 def _compact(groups, required, preferred, resume):
@@ -18,30 +50,38 @@ def _compact(groups, required, preferred, resume):
         isinstance(v, list) and all(isinstance(s, str) for s in v) for v in groups.values()
     ):
         return groups
-    items = [(category, s) for category, skills in groups.items() for s in skills]
-    if len(items) <= 40 or len(items) > 250:
+    if sum(map(len, groups.values())) > 250:
         return groups
 
-    keep, seen, categories = set(), set(), set()
+    # Prefer a skill's first occurrence, but keep a heading's first item if
+    # all of its skills have already appeared elsewhere.
+    items, seen = [], set()
+    for category, skills in groups.items():
+        start = len(items)
+        for skill in skills:
+            key = " ".join(skill.casefold().split())
+            if key not in seen:
+                items.append((category, skill))
+                seen.add(key)
+        if skills and len(items) == start:
+            items.append((category, skills[0]))
+    keep, categories = set(), set()
     rest = []
     for i, (category, skill) in enumerate(items):
-        key = " ".join(skill.casefold().split())
-        if key in seen and category in categories:
-            continue
         first = category not in categories
         categories.add(category)
-        seen.add(key)
-        if (first
+        if (len(items) <= 40 or first
                 or ats_score._CERT_TERM.search(skill)
                 or any(ats_score._match(skill, t) for t in required + preferred)):
             keep.add(i)
         else:
             rest.append(i)
     # Within the remaining space prefer skills demonstrated in the document.
-    work = " ".join(str(b) for section in ("experience", "projects")
-                    for entry in resume.get(section) or [] for b in entry.get("bullets") or [])
-    rest.sort(key=lambda i: not ats_score._match(work, items[i][1]))
-    keep.update(rest[:max(0, 40 - len(keep))])
+    if rest:
+        work = " ".join(str(b) for section in ("experience", "projects")
+                        for entry in resume.get(section) or [] for b in entry.get("bullets") or [])
+        rest.sort(key=lambda i: not ats_score._match(work, items[i][1]))
+        keep.update(rest[:max(0, 40 - len(keep))])
     selected = {category: [] for category in groups}
     for i in sorted(keep):
         category, skill = items[i]
@@ -49,17 +89,19 @@ def _compact(groups, required, preferred, resume):
     return selected
 
 
-def _lead(bullets, required, preferred):
+def _lead(bullets, required, preferred, weak):
     """Promote one achievement, retaining the narrative order of all other lines."""
     from services import ats_score
 
     def rank(text):
-        must = sum(ats_score._match(text, term) for term in required)
-        nice = sum(ats_score._match(text, term) for term in preferred)
-        if not must and not nice:
+        if not text.strip() or text.strip() in weak:
             return (False, False, False, False)
+        must = any(ats_score._match(text, term) for term in required)
+        nice = any(ats_score._match(text, term) for term in preferred)
+        if not must and not nice:
+            return (True, False, False, False)
         result = bool(ats_score._METRIC.search(ats_score._strip_versions(text)))
-        return (bool(must), must + nice < ats_score.DUMP_TERMS, result, bool(nice))
+        return (True, must, result, nice)
 
     first = max(range(len(bullets)), key=lambda i: rank(bullets[i]))
     return [bullets[first], *bullets[:first], *bullets[first + 1:]]
@@ -84,17 +126,22 @@ def optimize(resume, jd, *, today=None):
     if any(prefs.get(k) for k in ("locked_fact_ids", "omitted_fact_ids", "locked_skills",
                                   "omitted_bullet_texts", "omitted_section_ids", "omitted_sections")):
         return resume
-    terms = ats_score._job_terms(ats_score._normalize_jd(jd))
+    job = ats_score._normalize_jd(jd)
+    terms = ats_score._job_terms(job)
     required, preferred = terms["required"], terms["preferred"]
     if not (required or preferred) or len(required) + len(preferred) > 100:
         return resume
+    # Keep all lines visible to verification. Only promote evidence the scorer
+    # can distinguish from tool lists and restatements of the posting.
+    evidence = ats_score._job_evidence(ats_score._normalize_resume(resume), job, terms, today or date.today())
+    weak = set(evidence["dumps"] + evidence["copied"] + evidence["echoes"])
     candidate = deepcopy(resume)
     for section in ("experience", "projects"):
         for entry in candidate.get(section) or []:
             lines = entry.get("bullets")
             if (isinstance(lines, list) and len(lines) > 1 and all(isinstance(b, str) for b in lines)
                     and not (entry.get("pinned_bullets") or entry.get("locked") or entry.get("pinned"))):
-                entry["bullets"] = _lead(lines, required, preferred)
+                entry["bullets"] = _lead(lines, required, preferred, weak)
 
     skills = resume.get("skills")
     selected = _compact(skills, required, preferred, resume)
