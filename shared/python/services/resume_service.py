@@ -36,7 +36,9 @@ import logging
 import os
 import threading
 import uuid
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Any, Dict, Optional, Tuple
 
 from utils.db_connect import DBConnect
@@ -433,6 +435,9 @@ class ResumeService:
         """
         func_name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
         if not func_name:
+            if job_type == "extract_and_tailor":
+                # Local to this process. Never persist a monotonic timestamp.
+                payload = dict(payload, _queued_at=monotonic())
             _async_pool().submit(_process_job, job_id, job_type, payload)
             logger.info(f"Async job {job_id} ({job_type}) dispatched to background pool")
             return
@@ -1522,8 +1527,33 @@ def _derive_guest_profile(structured: Dict[str, Any]) -> Dict[str, Any]:
     return profile
 
 
+# Match the five-minute browser poll. Reserve time for deterministic guards,
+# record/ledger writes and the final poll after the last provider response.
+_TAILOR_TIMEOUT_SECONDS = 300
+_TAILOR_FINISH_SECONDS = 15
+_TAILOR_TIMEOUT_MESSAGE = (
+    "Tailoring timed out before your resume was ready. Please try again in a moment."
+)
+
+
 @_llm_usage.tag_job
 def _process_job(job_id: str, job_type: str, payload: dict):
+    if job_type == "extract_and_tailor":
+        from services.claude_client import model_deadline
+        deadline = payload.get("_queued_at", monotonic()) + _TAILOR_TIMEOUT_SECONDS
+        model_end = deadline - _TAILOR_FINISH_SECONDS
+        if model_end <= monotonic():
+            logger.warning("Tailoring job %s timed out in the queue", job_id)
+            get_resume_service().fail_job(
+                job_id, _TAILOR_TIMEOUT_MESSAGE, error_code="TAILORING_TIMEOUT",
+            )
+            return
+        with model_deadline(model_end):
+            return _run_job(job_id, job_type, payload, deadline)
+    return _run_job(job_id, job_type, payload)
+
+
+def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
     """Execute the appropriate pipeline step and store the result in MongoDB."""
     svc = get_resume_service()
     try:
@@ -2364,7 +2394,7 @@ def _process_job(job_id: str, job_type: str, payload: dict):
             executor = ThreadPoolExecutor(max_workers=2)
             try:
                 future_tailor = executor.submit(
-                    svc.tailor.tailor, structured, jd_analysis, fact_store,
+                    copy_context().run, svc.tailor.tailor, structured, jd_analysis, fact_store,
                     past_edits, payload.get("preferences"),
                 )
                 future_projects = None
@@ -2373,7 +2403,7 @@ def _process_job(job_id: str, job_type: str, payload: dict):
                     # candidate's REAL public work; in evidence_only mode
                     # (experienced candidates) every project MUST be one.
                     future_projects = executor.submit(
-                        svc.project_generator.generate_batch,
+                        copy_context().run, svc.project_generator.generate_batch,
                         projects_needed,
                         structured,
                         jd_analysis,
@@ -2386,11 +2416,20 @@ def _process_job(job_id: str, job_type: str, payload: dict):
 
                 # Wait for tailor (the longer call). Fail loudly if tailor errors.
                 try:
-                    from services.tailoring_policy import enabled
-                    result = future_tailor.result(timeout=300 if enabled() else 120)
+                    result = future_tailor.result(timeout=max(0, deadline - monotonic()))
+                except FuturesTimeoutError as exc:
+                    logger.warning("Tailoring job %s timed out (%ss budget): %s",
+                                   job_id, _TAILOR_TIMEOUT_SECONDS, exc)
+                    svc.fail_job(
+                        job_id,
+                        _TAILOR_TIMEOUT_MESSAGE,
+                        error_code="TAILORING_TIMEOUT",
+                    )
+                    return
                 except Exception as e:
-                    logger.error("extract_and_tailor: tailor failed: %s", e)
-                    svc.fail_job(job_id, f"Tailoring failed: {e}")
+                    logger.exception("Tailoring job %s failed", job_id)
+                    detail = str(e).strip() or "Please try again in a moment."
+                    svc.fail_job(job_id, f"Tailoring failed: {detail}")
                     return
 
                 # Best-effort: collect parallel project gen. If it errored or
@@ -2400,7 +2439,8 @@ def _process_job(job_id: str, job_type: str, payload: dict):
                 parallel_projects = []
                 if future_projects is not None:
                     try:
-                        parallel_projects = future_projects.result(timeout=60)
+                        remaining = deadline - _TAILOR_FINISH_SECONDS - monotonic()
+                        parallel_projects = future_projects.result(timeout=max(0, min(60, remaining)))
                     except FuturesTimeoutError:
                         logger.warning(
                             "extract_and_tailor: parallel project gen timed out — "

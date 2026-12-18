@@ -16,6 +16,11 @@ Tier override via env:
     Claude — BEDROCK_FLASH_MODEL_ID, BEDROCK_PRO_MODEL_ID, BEDROCK_PREVIEW_MODEL_ID
     Gemini — GEMINI_FLASH_MODEL_ID,  GEMINI_PRO_MODEL_ID,  GEMINI_PREVIEW_MODEL_ID
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from time import monotonic
+
 from services.llm_providers import get_provider
 from services.llm_providers.base import LLMRetriesExhaustedError
 
@@ -28,6 +33,24 @@ _provider = get_provider()
 CLAUDE_FLASH = _provider.FLASH
 CLAUDE_PRO = _provider.PRO
 CLAUDE_PREVIEW = _provider.PREVIEW
+
+_budget = ContextVar("json_call_budget", default=None)
+
+
+@contextmanager
+def model_deadline(deadline):
+    """Bound provider waits in this job only. Leave validation on the caller.
+
+    A late provider response cannot mutate a draft, write a cache entry or
+    settle quota. Each optional stage uses its existing error fallback.
+    """
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tailor-model")
+    token = _budget.set((deadline, pool))
+    try:
+        yield
+    finally:
+        _budget.reset(token)
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def claude_json(
@@ -54,7 +77,7 @@ def claude_json(
     """
     model = model or _provider.PRO
 
-    def call() -> dict:
+    def generate() -> dict:
         return _provider.json(
             prompt=prompt,
             max_tokens=max_tokens,
@@ -65,6 +88,22 @@ def claude_json(
             parts=parts,
             system=system,
         )
+
+    def call() -> dict:
+        budget = _budget.get()
+        if budget is None:
+            return generate()
+        deadline, pool = budget
+        if deadline <= monotonic():
+            raise TimeoutError("Tailoring model deadline reached")
+        from services import llm_usage
+        caller = llm_usage.current_caller()
+        future = pool.submit(copy_context().run, llm_usage.call_as, caller, generate)
+        try:
+            return future.result(timeout=max(0, deadline - monotonic()))
+        except TimeoutError as exc:
+            future.cancel()
+            raise TimeoutError(f"Tailoring timed out during {caller}") from exc
 
     if not cache or parts:
         return call()
@@ -96,6 +135,7 @@ clean_json_response = getattr(_provider, "clean_json_response", None)
 
 __all__ = [
     "claude_json",
+    "model_deadline",
     "get_claude_client",
     "get_active_provider",
     "CLAUDE_FLASH",
