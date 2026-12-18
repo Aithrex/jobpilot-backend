@@ -1882,7 +1882,7 @@ def title_level(title: Any) -> Optional[str]:
     for level, rx in _MANAGER_LEVEL:
         if rx.search(t):
             return level
-    return None
+    return jd_level_evidence.localized_title_level(t)
 
 
 # Phrases in a BODY that state an early-career target even when the title does
