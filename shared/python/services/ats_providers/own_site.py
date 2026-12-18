@@ -944,6 +944,18 @@ def endpoint_for_pages(host: str, pages: List[Tuple[str, str]]) -> Optional[Endp
 # Provider
 # ---------------------------------------------------------------------------
 
+def _detail_page_url(url: str, apply_url: str) -> str:
+    """Use the canonical public detail with the same posting id."""
+    if re.fullmatch(r"https://axqcap\.com/careers/\d+\.html", url):
+        return url.replace("://", "://www.", 1)
+    if url.startswith("https://www.deel.com/careers/position/"):
+        ids = parse_qs(urlparse(url).query).get("ashby_jid", [])
+        if (len(ids) == 1 and re.fullmatch("[a-f0-9-]+", ids[0])
+                and apply_url == f"https://jobs.deel.com/deel/job-details/{ids[0]}/application"):
+            return apply_url
+    return url
+
+
 class OwnSiteCareersProvider(AtsProvider):
     vendor = VENDOR
     label = "Company careers page"
@@ -1116,6 +1128,7 @@ class OwnSiteCareersProvider(AtsProvider):
         host, _listing = self._listing(endpoint)
         url = job.detail_url if str(job.detail_url).startswith("https://") \
             else job.apply_url
+        url = _detail_page_url(str(url), job.apply_url)
         if not host or not str(url).startswith("https://") or not _same_site(str(url), host):
             # LinkedIn hand-offs, mailto rows and anything off the employer's
             # host are never fetched.
@@ -1126,17 +1139,25 @@ class OwnSiteCareersProvider(AtsProvider):
             raise ChallengeError(self.vendor, status)
         if status != 200 or not body:
             return None
+        if url.startswith("https://www.axqcap.com/careers/"):
+            # The site serves UTF-8 without a charset; HTTP defaults to Latin-1.
+            try:
+                body = body.encode("latin1").decode("utf8")
+            except UnicodeError:
+                pass
         posting = _ld_posting(body)
         text = html_to_text(_html.unescape(posting.get("description") or "")).strip()
         main = _STRIP_RE.sub(" ", body)
         page_text = html_to_text(main).strip()
+        if url.startswith("https://www.axqcap.com/careers/") and "岗位要求" in page_text:
+            text = page_text
         if len(text) < 300 and len(page_text) > len(text):
             # A JSON-LD description is sometimes only a summary.
             if len(page_text) >= 300 and _POSTING_TEXT_RE.search(page_text):
                 text = page_text if not text else f"{text}\n\n{page_text}"
         if not text:
             return None
-        if not posting and (len(text) < 300 or not _POSTING_TEXT_RE.search(text)):
+        if not posting and (len(text) < 300 or not (_POSTING_TEXT_RE.search(text) or "岗位要求" in text)):
             # A page that does not read as a posting is not described as one.
             return None
         extra = self._application_from_detail(main, posting, url)

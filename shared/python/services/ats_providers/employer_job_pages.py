@@ -46,7 +46,13 @@ def _asml(body):
     req = _workday_id(str(job.get("applyUrl")), "asml.wd3.myworkdayjobs.com/ASMLEXT1", r"J-\d+")
     if not req or req != job.get("id"):
         return None
-    return _posting(job.get("displayJobTitle"), job.get("descriptionExternal"), req,
+    description = job.get("descriptionExternal")
+    experience = job.get("experienceLevel")
+    if (description and job.get("technicalField") == ["Software"]
+            and isinstance(experience, list) and len(experience) == 1
+            and re.fullmatch(r"\d{1,2}[-–]\d{1,2} years?", str(experience[0]))):
+        description = f"Work experience {experience[0]} Technical field Software\n{description}"
+    return _posting(job.get("displayJobTitle"), description, req,
                     job.get("datePosted"), job.get("location"), "", job.get("timeType"), "ASML")
 
 
