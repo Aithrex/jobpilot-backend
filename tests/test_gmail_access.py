@@ -29,6 +29,7 @@ def db(monkeypatch):
         monkeypatch.setenv(key, value)
     for key in ("GMAIL_ACCESS_GATE", "GOOGLE_OAUTH_CONSENT_MODE", "GMAIL_ACCESS_NOTIFY_EMAIL"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "testing")
     db = current_db()
     for name in ("gmail_access", "gmail_connections", "gmail_oauth_states", "users", "tailoring_records"):
         db[name].delete_many({})
@@ -70,9 +71,11 @@ def test_the_gate_follows_the_consent_screen_and_can_be_overridden(db, monkeypat
     monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "production")
     assert access.gate() == "open"
     monkeypatch.setenv("GMAIL_ACCESS_GATE", "invite")
+    assert access.gate() == "open"
+    monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "testing")
     assert access.gate() == "invite"
     monkeypatch.setenv("GMAIL_ACCESS_GATE", "nonsense")
-    assert access.gate() == "open"
+    assert access.gate() == "try"
 
 
 # --- try: connect first, ask if Google stops you ---------------------------
@@ -248,3 +251,86 @@ def test_owner_mistakes_are_400s_with_a_sentence(db, body):
     response = auth_app.test_client().post("/api/admin/gmail-access/approve",
                                            headers=auth(auth_app, ADMIN), json=body)
     assert response.status_code == 400 and response.get_json()["error"]
+
+
+def test_owner_preview_excludes_current_testers_and_makes_no_changes(db):
+    app = load_service_app("auth")
+    path = "/api/admin/gmail-access/preview"
+    payload = {"existing": "already@gmail.com", "used": 99}
+    client = app.test_client()
+    db.users.insert_many([{"email": email, "email_verified": True, "status": "active"}
+                          for email in ("already@gmail.com", "next@gmail.com", "extra@gmail.com")])
+    assert client.post(path, headers=auth(app, USER), json=payload).status_code == 403
+    response = client.post(path, headers=auth(app, ADMIN), json=payload)
+    assert response.status_code == 200
+    assert "no-store" in response.headers["Cache-Control"]
+    body = response.get_json()
+    assert body["addresses"] == ["next@gmail.com"]
+    assert body["eligible"] == 2 and body["deferred"] == 1
+    assert "already@gmail.com" not in response.get_data(as_text=True)
+    assert db.sent == [] and db.gmail_access.count_documents({}) == 0
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"existing": [], "used": 0}, {"existing": "", "used": True},
+    {"existing": "bad", "used": 1}, {"existing": "listed@example.test", "used": 0},
+    {"existing": "", "used": 1}, {"existing": "", "used": 101},
+])
+def test_preview_rejects_invalid_snapshots(db, payload):
+    app = load_service_app("auth")
+    response = app.test_client().post("/api/admin/gmail-access/preview",
+                                      headers=auth(app, ADMIN), json=payload)
+    assert response.status_code == 400 and "@" not in response.get_data(as_text=True)
+
+
+def test_no_tester_export_in_production(db, monkeypatch):
+    monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "production")
+    app = load_service_app("auth")
+    response = app.test_client().post("/api/admin/gmail-access/preview",
+                                      headers=auth(app, ADMIN), json={"existing": "", "used": 0})
+    assert response.status_code == 409
+
+
+def test_published_default_ignores_invite_gate_and_does_not_process_testers(resume, db, monkeypatch):
+    monkeypatch.delenv("GOOGLE_OAUTH_CONSENT_MODE", raising=False)
+    monkeypatch.setenv("GMAIL_ACCESS_GATE", "invite")
+    db.gmail_access.insert_one({"user_email": USER, "google_email": USER, "state": "requested"})
+    db.gmail_connections.insert_one({"user_email": "other@example.test", "gmail_address": "example@example.test",
+                                     "needs_reconnect": True})
+    assert status(resume)["access"]["gate"] == "open"
+    client = resume.test_client()
+    assert client.get("/api/resume/gmail/auth-url", headers=auth(resume)).status_code == 200
+    refused = client.post("/api/resume/gmail/access-request", headers=auth(resume),
+                          json={"google_email": "changed@example.test"})
+    assert refused.status_code == 409
+    app = load_service_app("auth")
+    client = app.test_client()
+    for action in ("approve", "remove", "preview"):
+        assert client.post("/api/admin/gmail-access/" + action, headers=auth(app, ADMIN),
+                           json={"user_email": USER}).status_code == 409
+    response = client.get("/api/admin/gmail-access", headers=auth(app, ADMIN))
+    assert "@" not in response.get_data(as_text=True)
+    body = response.get_json()
+    assert body["consent_mode"] == "production" and body["pending"] == []
+    assert body["connections"]["total"] == 1 and body["connections"]["needs_reconnect"] == 1
+    assert "linked_over_7_days_ago" not in body["connections"]
+    assert db.sent == [] and db.gmail_access.find_one({})["state"] == "requested"
+
+
+def test_mark_added_cannot_approve_an_attempt_or_a_different_pending_address(db):
+    app = load_service_app("auth")
+    client = app.test_client()
+    path = "/api/admin/gmail-access/approve"
+    access.record_attempt(USER)
+    response = client.post(path, headers=auth(app, ADMIN), json={"user_email": USER})
+    assert response.status_code == 400
+    access.request_access(USER, "new@example.test")
+    notices = list(db.sent)
+    stale = {"user_email": USER, "google_email": "old@example.test"}
+    response = client.post(path, headers=auth(app, ADMIN), json=stale)
+    assert response.status_code == 400
+    assert access.access_for(USER)["state"] == "requested" and db.sent == notices
+    current = {"user_email": USER, "google_email": "new@example.test"}
+    response = client.post(path, headers=auth(app, ADMIN), json=current)
+    assert response.status_code == 200 and response.get_json()["notified"]
+    assert access.access_for(USER)["state"] == "approved"

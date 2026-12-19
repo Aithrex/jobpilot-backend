@@ -92,7 +92,8 @@ GMAIL_REQUEST_INTERVAL_SECONDS = 1.0
 #   3 (2026-11-16): interview wording must be a stated, unconditional event about
 #                   the person; automatic Interviewing moves the new rules no
 #                   longer support are put back (`_retract_stale_interviews`).
-SCAN_VERSION = 3
+#   4: recognize direct ATS outcomes and review contradictory timelines.
+SCAN_VERSION = 4
 # Text kept per message for the rules. A decision sentence sits near the top;
 # this is room for a long greeting and a quoted job description.
 BODY_TEXT_LIMIT = 6000
@@ -234,14 +235,9 @@ def gmail_configured() -> bool:
 
 
 def consent_mode() -> str:
-    """`testing` until the owner has published the Google consent screen.
-
-    Google cannot be asked which it is, so the deployment says so with
-    GOOGLE_OAUTH_CONSENT_MODE=production. Until then users are told the truth:
-    Google ends each connection after 7 days.
-    """
+    """The Gmail client is published. Only a separate testing project needs tester gates."""
     raw = (_get_config_value("GOOGLE_OAUTH_CONSENT_MODE", "") or "").strip().lower()
-    return "production" if raw == "production" else "testing"
+    return "testing" if raw == "testing" else "production"
 
 
 def _config_int(key: str, default: int, low: int, high: int) -> int:
@@ -1085,6 +1081,8 @@ def _primary_employer_token(label: str, index: List[Dict[str, Any]]) -> str:
 def _application_body(msg: Dict[str, Any]) -> str:
     """Only application content can establish identity or an outcome."""
     text = html.unescape(str(msg.get("body") or msg.get("snippet") or ""))[:12000]
+    if "\n" in text:
+        text = _readable(text)
     cuts = [found.start() for found in (_FOOTER_START.search(text),
                                         _LEGAL_FOOTER.search(text, _LEGAL_FOOTER_FROM)) if found]
     return text[:min(cuts)] if cuts else text
@@ -1296,6 +1294,7 @@ def _build_record_index(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "recruiter_email": recruiter_email,
             "recruiter_domain": recruiter_domain,
             "current_status": app.get("status") or "draft",
+            "confirmation_pending": bool(app.get("confirmation_pending") or app.get("batch_confirmation_pending")),
             "gmail_evidence_ms": app.get("gmail_evidence_ms") or 0,
             "status_updated_at": app.get("updated_at"),
             "gmail_updated_at": app.get("gmail_updated_at"),
@@ -1607,7 +1606,7 @@ _REJECTION_PATTERNS = [
     r"\b(?:go|going|gone|went) in (?:a|another) different direction\b",
 
     # ── "we will not be moving/proceeding forward" family ────────────────
-    r"\bwe (?:will|won['’]t|will not|are not|won['’]?t be) (?:moving|proceeding|progressing|going) (?:forward|further|ahead) (?:with|in)\b",
+    r"\bwe (?:won['’]t|will not|are not|won['’]?t be) (?:moving|proceeding|progressing|going) (?:forward|further|ahead) (?:with|in)\b",
     r"\bnot (?:be |going to be )?(?:moving|proceeding|progressing|advancing) (?:forward|further) (?:with your|in (?:our|the))",
     # The plain forms the two above miss: "we will not be moving forward.",
     # "unable to move your application forward", "can't proceed further".
@@ -1617,21 +1616,17 @@ _REJECTION_PATTERNS = [
 
     # ── "decision not to" / "decision (was) made" family — Veeva, Workday ─
     r"\b(?:made (?:the |a )?)?decision (?:not |against )to (?:move|go|proceed|continue) forward\b",
-    r"\bwe['’]?ve (?:made the |come to a |reached a )?decision (?:not |against )to\b",
+    r"\bdecided not to (?:advance|progress|pursue|move forward with|proceed with) your (?:application|candidacy|profile)\b",
     r"\b(?:we have )?decided (?:not |against )to (?:offer|proceed|continue|move forward)\b",
     r"\bnot to (?:move|go|proceed) forward (?:at this time|with your|in (?:our|the))",
-    r"\bdecision has been made not to\b",
-
-    # ── "after careful review" follow-up phrases ─────────────────────────
-    r"\bafter (?:careful |thorough |a careful |much )?(?:consideration|review|deliberation)[,]?\s+we\b.{0,80}\b(?:not|other|unable|unfortunately|cannot|won['’]?t|will not)\b",
-    r"\bafter (?:reviewing|evaluating) your (?:application|resume|profile)[,]? we\b.{0,80}\b(?:not|unable|other|won['’]?t|cannot)\b",
+    r"\bdecision has been made not to (?:advance|proceed|move forward|offer you)\b",
 
     # ── "your application was not selected" family ───────────────────────
     r"\byour application (?:was|has been) (?:not selected|unsuccessful|declined|rejected)\b",
     r"\byour application for [^.!?\n]{2,180}? (?:was|has been) (?:not selected|unsuccessful|declined|rejected)\b",
     r"\b(?:application|candidacy) (?:has been |was |is )(?:unsuccessful|declined|rejected)\b",
     r"\bnot (?:been )?selected (?:for (?:this|the|that|an?|our|further)|to (?:move|proceed|advance|continue))\b",
-    r"\b(?:we are|we['’]?re|i am|i['’]?m) unable to (?:move forward|proceed|offer|continue|advance)\b",
+    r"\b(?:we are|we['’]?re|i am|i['’]?m) unable to (?:move forward|proceed|continue|advance)\b(?! (?:until|unless|without|before|with (?:the |your )?(?:call|interview|meeting)))",
     r"\b(?:unable|not able) to offer you (?:a|an|the|this) (?:position|role|job|interview|offer)\b",
     r"\bwill not be (?:extending|making) (?:you )?an offer\b",
 
@@ -1667,7 +1662,7 @@ _REJECTION_PATTERNS = [
     # Lever: "we won't be progressing with your application"
     r"\bwon['’]?t be (?:progressing|advancing) (?:with|in) your\b",
     # Ashby: "After review, your application has not been selected"
-    r"\b(?:after review|upon review)[,]?\s+your (?:application|profile|candidacy)\s+(?:has |was )?not\b",
+    r"\b(?:application|profile|candidacy) (?:has |was |is )?not (?:been )?(?:chosen|selected|shortlisted|successful)\b",
     # SmartRecruiters: "we are pursuing other candidates"
     r"\bwe (?:are|are currently) pursuing (?:other|another) candidate",
 ]
@@ -1719,16 +1714,15 @@ _OFFER_PATTERNS = [
     r"\b(?:we are|we['’]re|i am|i['’]m) (?:making|extending) you (?:an |a formal )?offer\b",
 
     # ── offer letter mechanics ───────────────────────────────────────────
-    r"\boffer letter (?:attached|enclosed|below|is ready|has been (?:sent|generated)|for your review)\b",
+    r"\boffer letter (?:is |has been )?(?:attached|enclosed|below|ready|sent|generated|for your review)\b",
+    r"\b(?:attached|enclosed|sent) (?:your|the) (?:formal |written )?offer letter\b",
     r"\bplease (?:find |review |see )?(?:your |the |attached )?offer (?:letter |of employment |package )?(?:attached|enclosed|below)\b",
     r"\b(?:reviewing|signing|countersigning|accepting) (?:your |the )?offer (?:letter|package)\b",
     r"\b(?:e[- ]?signature|docusign).{0,30}\boffer (?:letter|package)\b",
     r"\boffer (?:package|letter|details) (?:include[ds]?|outlines?|contains?)\b",
 
-    # ── compensation / start-date discussion in offer context ────────────
-    r"\b(?:your |the )(?:base salary|annual salary|total compensation|comp package|starting salary|sign[- ]on bonus)\b.{0,60}\b(?:would be|will be|of \$|is \$)",
-    r"\bstart(?:ing)? (?:date|day) (?:would be|will be|of) (?:[A-Z][a-z]+\s+\d|the \d|on)\b",
-    r"\bcongratulations[!.,]\s*[a-z\s]{0,80}\boffer\b",
+    # Salary ranges and possible start dates also appear in screening emails.
+    r"\bcongratulations[!.,]\s*[a-z\s]{0,80}\b(?:job offer|offer of employment|offer letter)\b",
 
     # ── ATS-specific offer phrasing ──────────────────────────────────────
     # Greenhouse: "you've been extended an offer"
@@ -1786,6 +1780,7 @@ _INTERVIEW_PATTERN_KINDS = [
     (r"\bcalendar invite (?:for|to) (?:your |the |our )?(?:interview|screen|call|chat|meeting)\b", "strong"),
 
     # ── invitations to interviews / next rounds ──────────────────────────
+    (r"\byou(?: have|['’]ve| are|['’]re)(?: been)? (?:invited|selected|shortlisted) (?:to|for) (?:an? |the )?(?:technical |video |virtual |panel |phone |first[- ]round |final )?(?:interview|phone screen)\b", "strong"),
     # Must have a clear "we want to invite you" — not "if invited"
     (r"\b(?:we['’]?d like|we would like|i['’]?d like|i would like) to (?:invite|set up|schedule)\s+(?:you )?(?:for |to )?(?:an? |the )?(?:interview|screen|call|chat|conversation|next (?:round|step|stage))\b", "strong"),
     (r"\b(?:we['’]?re|i['’]?m|we are) (?:inviting|extending an invitation to) you (?:to|for)\b", "strong"),
@@ -1843,6 +1838,7 @@ _INTERVIEW_KIND_REGEX = [(re.compile(p, re.IGNORECASE), kind) for p, kind in _IN
 # Boilerplate can prevent a false interview, but cannot prove a submission.
 # A receipt requires an acknowledgement specifically about the application.
 _APPLICATION_ACK_REGEX = [re.compile(p, re.IGNORECASE) for p in (
+    r"\b(?:confirm|acknowledge|confirming|acknowledging) (?:the )?receipt of your application\b",
     r"\b(?:thanks|thank you|many thanks) for (?:applying|your application|submitting (?:your|an) application|taking the time to apply)\b",
     r"\bwe(?: have|['’]ve)? (?:received|got) your application\b",
     r"\byour application (?:has been |is currently |was )?(?:successfully )?(?:received|submitted|on file|in our system)\b",
@@ -1891,9 +1887,11 @@ _SOCIAL_PLUG = re.compile(
     r"\b(?:follow us|on (?:linkedin|twitter|instagram|facebook|youtube)|subscribe|newsletter|"
     r"talent (?:community|network)|join our community)\b", re.IGNORECASE)
 _INTERVIEW_RANK = {"soft": 1, "strong": 2}
+# "Your application to <employer>" is also used for real invitations.
+# Only an explicit acknowledgement in the subject weakens the evidence.
 _RECEIPT_SUBJECT = re.compile(
     r"\b(?:application (?:received|submitted|confirmation|acknowledg\w*)|thank(?:s| you) for (?:applying|your application|your interest)|"
-    r"we(?:['’]ve| have)? received your application|your application (?:to|for|with|has been received))\b", re.IGNORECASE)
+    r"we(?:['’]ve| have)? received your application|your application (?:has been|was) received)\b", re.IGNORECASE)
 
 
 def _sentence_around(text: str, start: int, end: int) -> str:
@@ -1924,6 +1922,8 @@ def _interview_signal(text: str) -> Optional[Tuple[str, str]]:
                 return phrase, "strong"
             sentence = _sentence_around(text, m.start(), m.end())
             if _SELECTION_CONDITION.search(sentence) or _GENERAL_PROCESS.search(sentence):
+                continue
+            if re.search(r"\b(?:interview is on hold|available for (?:any|other|different) (?:of |roles?|positions?))\b", sentence, re.I):
                 continue
             if kind == "progress" and not _SECOND_PERSON.search(sentence):
                 continue
@@ -1958,7 +1958,8 @@ def _scan_patterns(text: str, regexes: List[re.Pattern], stated: bool = False) -
         return None
     for rx in regexes:
         for m in rx.finditer(text):
-            if stated and _CONDITIONAL_LEAD.search(_sentence_lead(text, m.start())):
+            if stated and (_CONDITIONAL_LEAD.search(_sentence_lead(text, m.start()))
+                           or _SELECTION_CONDITION.search(_sentence_around(text, m.start(), m.end()))):
                 continue
             return m.group(0)[:160]
     return None
@@ -2039,7 +2040,7 @@ def extract_deterministic_signals(messages: List[Dict[str, Any]]) -> Dict[str, A
                  link=bool(_ACTION_LINK.search(interview[0]) or _MEETING_LINK.search(interview[0])),
                  strength=interview[1])
         if "receipt" not in found:
-            phrase = _scan_patterns(text, _APPLICATION_ACK_REGEX)
+            phrase = _scan_patterns(text, _APPLICATION_ACK_REGEX, stated=True)
             if phrase:
                 keep("receipt", phrase, msg, order)
 
@@ -2080,27 +2081,35 @@ def reconcile_classification(
     rejection = deterministic.get("rejected")
     strength = (rejection or {}).get("strength", "strong")
 
+    # More than one application cycle can share a title and employer. An
+    # acknowledgement after a terminal decision, or a new invitation after an
+    # offer, needs a person to choose. A courtesy acknowledgement in the
+    # decision itself is not a new submission.
+    outcomes = {k: v for k, v in deterministic.items()
+                if k in ("rejected", "withdrawn", "offer", "interviewing", "receipt")}
+    if len(outcomes) > 1:
+        latest = max(outcomes, key=lambda k: (outcomes[k].get("internal_date") or 0, k != "receipt"))
+        signal = outcomes[latest]
+        terminal = {"rejected", "withdrawn", "offer"} & outcomes.keys()
+        reopened = latest in ("receipt", "interviewing") and any(
+            outcomes[k].get("message_id") != signal.get("message_id") for k in terminal)
+        conflicting = len(terminal) > 1 or (
+            "interviewing" in outcomes and bool(terminal)
+            and (not outcomes["interviewing"].get("internal_date") or any(
+                (outcomes[k].get("internal_date") or 0) <= outcomes["interviewing"]["internal_date"]
+                for k in terminal)))
+        if reopened or conflicting:
+            return {"status": "applied" if latest == "receipt" else latest,
+                    "confidence": 0.85, "source": "deterministic",
+                    "evidence_message_id": signal.get("message_id"),
+                    "reason": f'Conflicting outcomes need review. Latest evidence: "{signal["phrase"]}"'}
+
     # 0. The candidate withdrew. An explicit decline still outranks it.
     if "withdrawn" in deterministic and not (rejection and strength == "strong"):
         signal = deterministic["withdrawn"]
         return {"status": "withdrawn", "confidence": 0.95, "source": "deterministic",
                 "evidence_message_id": signal.get("message_id"),
                 "reason": f'Withdrawal confirmed: "{signal["phrase"]}"'}
-
-    # A historical rejection must not erase a newer outcome. Conflicting
-    # terminal/positive evidence is retained for review instead of guessing.
-    outcomes = {k: v for k, v in deterministic.items() if k in ("rejected", "offer", "interviewing")}
-    if "rejected" in outcomes and len(outcomes) > 1:
-        latest = max(outcomes, key=lambda k: outcomes[k].get("internal_date") or 0)
-        times = [v.get("internal_date") or 0 for v in outcomes.values()]
-        # Equal/missing timestamps cannot establish chronology.
-        uncertain_order = not all(times) or len(set(times)) < len(times)
-        unusual_transition = latest != "rejected" or "offer" in outcomes
-        if uncertain_order or unusual_transition:
-            signal = outcomes[latest]
-            return {"status": latest, "confidence": 0.85, "source": "deterministic",
-                    "evidence_message_id": signal.get("message_id"),
-                    "reason": f'Conflicting outcomes need review. Latest evidence: "{signal["phrase"]}"'}
 
     # 1. Current rejection.
     if rejection:
@@ -2404,7 +2413,7 @@ def _is_funnel_backwards(current: str, proposed: str) -> bool:
         return True
     if current in ("rejected", "ghosted", "withdrawn"):
         # Terminal states — only reopen if very confident, and never auto.
-        return proposed not in ("rejected", "ghosted", "withdrawn")
+        return proposed != current
     cur_rank = _FUNNEL_ORDER.get(current)
     new_rank = _FUNNEL_ORDER.get(proposed)
     if cur_rank is None or new_rank is None:
@@ -2414,7 +2423,7 @@ def _is_funnel_backwards(current: str, proposed: str) -> bool:
 def _records_for_user(user_email: str) -> List[Dict[str, Any]]:
     db = DBConnect().get_db()
     cursor = db.tailoring_records.find(
-        {"user_email": user_email},
+        {"deleted": {"$ne": True}, "user_email": user_email},
         {
             "record_id": 1,
             "jd_analysis.job_title": 1,
@@ -2426,6 +2435,8 @@ def _records_for_user(user_email: str) -> List[Dict[str, Any]]:
             "application.recruiter_email": 1,
             "application.job_url": 1,
             "application.requisition_id": 1,
+            "application.confirmation_pending": 1,
+            "application.batch_confirmation_pending": 1,
             "application.gmail_evidence_ms": 1,
             "application.updated_at": 1,
             "application.gmail_updated_at": 1,
@@ -2444,7 +2455,7 @@ def _apply_status(user_email: str, record_id: str, status: str,
     if status not in VALID_STATUSES:
         return False
     db = DBConnect().get_db()
-    record = db.tailoring_records.find_one({"record_id": record_id, "user_email": user_email}, {"application": 1})
+    record = db.tailoring_records.find_one({"record_id": record_id, "deleted": {"$ne": True}, "user_email": user_email}, {"application": 1})
     if not record:
         return False
     application = record.get("application") or {}
@@ -2455,7 +2466,10 @@ def _apply_status(user_email: str, record_id: str, status: str,
     }
     if evidence_ms:
         updates["application.gmail_updated_at"] = updates["application.updated_at"]
-    if status == "applied" and not application.get("applied_at"):
+    if application.get("confirmation_pending") or application.get("batch_confirmation_pending"):
+        updates["application.confirmation_pending"] = False
+        updates["application.batch_confirmation_pending"] = False
+    if status == "applied" and not (application.get("applied_at") or application.get("applied_date")):
         applied_at = updates.setdefault(
             "application.applied_at",
             datetime.fromtimestamp(evidence_ms / 1000, timezone.utc) if evidence_ms else datetime.now(timezone.utc))
@@ -2471,7 +2485,7 @@ def _apply_status(user_email: str, record_id: str, status: str,
                 applied_at, user_email)
         except Exception as e:
             logger.warning("[gmail-sync] applied_date derivation failed: %s", e)
-    query = {"record_id": record_id, "user_email": user_email}
+    query = {"record_id": record_id, "user_email": user_email, "deleted": {"$ne": True}}
     if expected_status is not None:
         if expected_status == "draft":
             query["$or"] = [{"application.status": "draft"}, {"application.status": {"$exists": False}}]
@@ -2735,7 +2749,7 @@ def _sync_user(user_email: str, lock_id: str) -> Dict[str, Any]:
             # user has not changed their application and its age still matters.
             if match_confidence >= AUTO_APPLY_CONFIDENCE and confidence >= AUTO_APPLY_CONFIDENCE and evidence_ms:
                 DBConnect().get_db().tailoring_records.update_one(
-                    {"record_id": record_id, "user_email": user_email,
+                    {"deleted": {"$ne": True}, "record_id": record_id, "user_email": user_email,
                      "application.status": new_status},
                     {"$max": {"application.gmail_evidence_ms": evidence_ms}},
                 )
@@ -2794,6 +2808,7 @@ def _sync_user(user_email: str, lock_id: str) -> Dict[str, Any]:
             "subject": primary.get("subject"),
             "snippet": primary.get("snippet"),
             "current_status": rec_meta["current_status"],
+            "was_confirmation_pending": rec_meta.get("confirmation_pending", False),
             "suggested_status": new_status,
             "requires_status_selection": new_status is None,
             "requires_application_match": rec_meta.get("requires_application_match", False),
@@ -2832,6 +2847,7 @@ def _sync_user(user_email: str, lock_id: str) -> Dict[str, Any]:
             suggestion["auto_applied"] = True
             suggestion["applied_at"] = datetime.now(timezone.utc)
             rec_meta["current_status"] = new_status
+            rec_meta["confirmation_pending"] = False
             auto_applied += 1
             logger.info(
                 "[gmail-sync] auto_applied record=%s %s→%s confidence=%.2f",
@@ -3076,7 +3092,7 @@ def sync_due(budget_seconds: float = 600.0, now: Optional[datetime] = None) -> D
         user = db.users.find_one({"email": email}, {"last_login": 1}) or {}
         seen = _as_utc(user.get("last_login"))
         if (seen and seen < active_since) or not db.tailoring_records.find_one(
-                {"user_email": email}, {"_id": 1}):
+                {"deleted": {"$ne": True}, "user_email": email}, {"_id": 1}):
             skipped += 1
             continue
         due.append((0 if unfinished else 1, last or datetime.min.replace(tzinfo=timezone.utc), email))
@@ -3089,7 +3105,7 @@ def sync_due(budget_seconds: float = 600.0, now: Optional[datetime] = None) -> D
         carry = []
         for email, run_id in pending:
             # At least one user per tick, so a slow box still makes progress.
-            if touched and time.monotonic() - started > budget_seconds:
+            if touched and time.monotonic() - started >= budget_seconds:
                 carry.append((email, run_id))
                 continue
             touched.add(email)
@@ -3106,7 +3122,7 @@ def sync_due(budget_seconds: float = 600.0, now: Optional[datetime] = None) -> D
                 carry.append((email, out["run_id"]))
             elif not out.get("already_running") and not out.get("superseded"):
                 result["finished"] += 1
-        if carry and time.monotonic() - started > budget_seconds:
+        if carry and time.monotonic() - started >= budget_seconds:
             for email, run_id in carry:
                 if run_id:
                     pause_run(email, run_id)
@@ -3148,7 +3164,7 @@ def status_payload(user_email: str, light: bool = False) -> Dict[str, Any]:
     from services import gmail_access_service
     payload["access"].update(gmail_access_service.access_for(user_email, bool(conn)))
     payload["tracked_applications"] = DBConnect().get_db().tailoring_records.count_documents(
-        {"user_email": user_email})
+        {"deleted": {"$ne": True}, "user_email": user_email})
     if not conn:
         payload["state"] = "not_connected"
         return payload
@@ -3200,10 +3216,8 @@ def health_report() -> Dict[str, Any]:
         docker compose --env-file /etc/jobpilot/compose.env exec worker python -c \
           "from services.gmail_service import print_health; print_health()"
     """
-    now = datetime.now(timezone.utc)
     connections = list(_connections().find({}, {
-        "needs_reconnect": 1, "last_synced_at": 1, "linked_at": 1, "scan_next_page_token": 1}))
-    week = now - timedelta(days=TESTING_ACCESS_DAYS)
+        "needs_reconnect": 1, "last_synced_at": 1, "scan_next_page_token": 1}))
     return {
         "settings_present": {key: bool(_get_config_value(key, "")) for key in (
             "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_REDIRECT_URI",
@@ -3218,9 +3232,6 @@ def health_report() -> Dict[str, Any]:
             "needs_reconnect": sum(bool(c.get("needs_reconnect")) for c in connections),
             "never_finished_a_scan": sum(not c.get("last_synced_at") for c in connections),
             "scan_unfinished": sum(bool(c.get("scan_next_page_token")) for c in connections),
-            "linked_over_7_days_ago": sum(
-                bool(_as_utc(c.get("linked_at")) and _as_utc(c.get("linked_at")) < week)
-                for c in connections),
         },
     }
 
@@ -3239,7 +3250,7 @@ def list_activity(user_email: str, limit: int = 20) -> List[Dict[str, Any]]:
     record_ids = [d.get("record_id") for d in docs if d.get("record_id")]
     current = {r["record_id"]: (r.get("application") or {}).get("status") or "draft"
                for r in DBConnect().get_db().tailoring_records.find(
-                   {"user_email": user_email, "record_id": {"$in": record_ids}},
+                   {"deleted": {"$ne": True}, "user_email": user_email, "record_id": {"$in": record_ids}},
                    {"record_id": 1, "application.status": 1, "_id": 0})}
     changes = []
     for d in docs:
@@ -3317,11 +3328,14 @@ def undo_auto_apply(user_email: str, suggestion_id: str) -> Dict[str, Any]:
     from_status = s.get("current_status") or "draft"
     db = DBConnect().get_db()
     record = db.tailoring_records.find_one(
-        {"record_id": s["record_id"], "user_email": user_email}, {"application": 1}) or {}
+        {"deleted": {"$ne": True}, "record_id": s["record_id"], "user_email": user_email}, {"application": 1}) or {}
     application = record.get("application") or {}
     now = datetime.now(timezone.utc)
     update: Dict[str, Any] = {"$set": {"application.status": from_status,
                                        "application.updated_at": now, "updated_at": now}}
+    if s.get("was_confirmation_pending") and from_status in ("draft", "saved"):
+        update["$set"]["application.confirmation_pending"] = True
+        update["$set"]["application.batch_confirmation_pending"] = True
     if to_status == "applied" and application.get("applied_at_source") == "gmail_receipt":
         # The applied date came from this email too.
         update["$unset"] = {key: "" for key in (
@@ -3334,7 +3348,7 @@ def undo_auto_apply(user_email: str, suggestion_id: str) -> Dict[str, Any]:
     if stage_date and moved_at and abs((stage_date - moved_at).total_seconds()) < 2:
         update.setdefault("$unset", {})[f"application.stage_dates.{to_status}"] = ""
     restored = db.tailoring_records.update_one(
-        {"record_id": s["record_id"], "user_email": user_email, "application.status": to_status},
+        {"deleted": {"$ne": True}, "record_id": s["record_id"], "user_email": user_email, "application.status": to_status},
         update)
     if not restored.matched_count:
         raise GmailUndoError("status_changed")
@@ -3507,7 +3521,7 @@ def apply_suggestion(user_email: str, suggestion_id: str,
     # Retain ownership validation for explicitly selected legacy candidates.
     if record_id and record_id in {r.get("record_id") for r in s.get("candidate_records", [])}:
         if not DBConnect().get_db().tailoring_records.find_one(
-                {"record_id": record_id, "user_email": user_email}, {"_id": 1}):
+                {"deleted": {"$ne": True}, "record_id": record_id, "user_email": user_email}, {"_id": 1}):
             raise LookupError("Application not found")
     s = _validated_suggestion(s, _build_record_index(_records_for_user(user_email)))
     if s is None:
@@ -3521,7 +3535,7 @@ def apply_suggestion(user_email: str, suggestion_id: str,
     if selected_id not in candidates:
         raise ValueError("Choose one of the matching applications")
     selected = DBConnect().get_db().tailoring_records.find_one(
-        {"record_id": selected_id, "user_email": user_email}, {"jd_analysis": 1})
+        {"deleted": {"$ne": True}, "record_id": selected_id, "user_email": user_email}, {"jd_analysis": 1})
     if not selected:
         raise LookupError("Application not found")
     # Claim the decision before touching a record. Two tabs may choose two

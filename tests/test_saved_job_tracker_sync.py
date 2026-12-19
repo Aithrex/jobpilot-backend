@@ -26,6 +26,20 @@ def test_norm_job_label_ignores_punctuation():
     assert _norm_job_label("Acme Corp") == _norm_job_label("acme-corp")
 
 
+def test_matching_role_is_not_evidence_of_the_same_posting(mock_db):
+    mock_db["saved_jobs"].delete_many({})
+    mock_db["tailoring_records"].delete_many({})
+    svc = JobService()
+    svc.touch_pipeline(_posting(), USER, "applied")
+    second = dict(_posting(), job_id="career-pages:req-99", apply_link="https://acme.example/apply/99")
+    svc.touch_pipeline(second, USER, "applied")
+    svc.update_saved_job(JOB_ID, status="rejected", user_email=USER)
+    rows = list(mock_db.tailoring_records.find({"user_email": USER}))
+    assert {r["source_job_id"]: r["application"]["status"] for r in rows} == {
+        JOB_ID: "rejected", "career-pages:req-99": "applied",
+    }
+
+
 def test_applied_saved_job_moves_unlinked_tailoring_record(mock_db):
     mock_db["saved_jobs"].delete_many({})
     mock_db["tailoring_records"].delete_many({})

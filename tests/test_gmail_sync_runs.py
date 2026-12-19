@@ -328,8 +328,12 @@ def test_status_says_when_google_will_end_a_testing_mode_connection(db, monkeypa
     assert published["gate"] == "open" and published["state"] == "approved"
 
 
-def test_consent_mode_is_testing_until_the_owner_says_otherwise(monkeypatch):
+def test_consent_mode_requires_explicit_testing_opt_in(monkeypatch):
     monkeypatch.delenv("GOOGLE_OAUTH_CONSENT_MODE", raising=False)
+    assert gs.consent_mode() == "production"
+    monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "unknown")
+    assert gs.consent_mode() == "production"
+    monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "Testing")
     assert gs.consent_mode() == "testing"
     monkeypatch.setenv("GOOGLE_OAUTH_CONSENT_MODE", "Production")
     assert gs.consent_mode() == "production"
@@ -490,7 +494,11 @@ def test_scheduled_sync_survives_one_users_failure(db, monkeypatch):
 
 
 def test_scheduled_sync_pauses_what_its_budget_cannot_finish(db, monkeypatch):
+    from types import SimpleNamespace
     _two_due_users(db, monkeypatch)
+    # Fast work can finish within one monotonic tick, including on Windows.
+    ticks = iter([0.0, 0.0, 0.0])
+    monkeypatch.setattr(gs, "time", SimpleNamespace(monotonic=lambda: next(ticks, 1.0)))
     paused = []
     monkeypatch.setattr(gs, "run_slice", lambda email, run_id=None, **_: {
         "run_id": f"run-{email[0]}", "continue": True})
@@ -558,5 +566,69 @@ def test_the_owner_health_report_names_settings_without_their_values(db, monkeyp
     assert report["settings_present"]["GMAIL_TOKEN_ENCRYPTION_KEY"] is True
     assert report["redirect_uri"] == "https://aspirely.me/oauth/gmail/callback"
     assert report["connections"] == {"total": 1, "needs_reconnect": 1, "never_finished_a_scan": 1,
-                                     "scan_unfinished": 0, "linked_over_7_days_ago": 1}
+                                     "scan_unfinished": 0}
     assert "super-secret" not in str(report)
+
+
+@pytest.mark.parametrize("expected,prior,body", [
+    ("applied", "draft", "We confirm receipt of your application."),
+    ("interviewing", "applied", "You have been invited to a technical interview."),
+    ("offer", "interviewing", "Your formal offer letter is attached."),
+    ("rejected", "interviewing", "We have decided not to advance your application."),
+])
+def test_mailbox_to_tracker_and_admin(db, monkeypatch, expected, prior, body):
+    """One actual sync decision, rendered by both tracker and admin read paths."""
+    from _vg_support import load_service_app
+    from flask_jwt_extended import create_access_token
+    from services.admin_metrics_service import tracker_pipelines
+
+    connect(db)
+    track(db, status=prior)
+    subject = "Your application to Acme for Platform Engineer"
+    mail = message("m-stage", subject, f"Acme - Platform Engineer. {body}")
+    mailbox(monkeypatch, [[mail]])
+    summary = gs.run_slice(USER, gs.start_run(USER)["run_id"])
+    assert summary["auto_applied"] == 1
+    app = load_service_app("resume")
+    with app.app_context():
+        token = create_access_token(identity=USER)
+    response = app.test_client().get(
+        "/api/resume/tailoring-records?view=list",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200
+    row, = response.get_json()["records"]
+    assert row["application"]["status"] == expected
+    counts = tracker_pipelines([USER])[USER]
+    assert counts["by_status"] == {expected: 1}
+    assert counts["in_progress"] == int(expected in ("applied", "interviewing"))
+
+
+def test_gmail_skips_deleted_records_even_if_deleted_after_matching(db, monkeypatch):
+    connect(db)
+    track(db, deleted=True)
+    mailbox(monkeypatch, [[REJECTION]])
+    assert gs.status_payload(USER)["tracked_applications"] == 0
+    assert gs._records_for_user(USER) == []
+    assert not gs._apply_status(USER, "r1", "rejected", expected_status="applied")
+
+
+def test_gmail_respects_date_only_and_undo_restores_pending_confirmation(db, monkeypatch):
+    connect(db)
+    track(db, status="draft")
+    db.tailoring_records.update_one({"record_id": "r1"}, {"$set": {
+        "application.applied_date": "2026-01-12",
+        "application.confirmation_pending": True,
+    }})
+    receipt = message("m-date", "Thank you for applying to Acme",
+                      "We received your application for the Platform Engineer role at Acme.")
+    mailbox(monkeypatch, [[receipt]])
+    gs.run_slice(USER, gs.start_run(USER)["run_id"])
+    def current():
+        return db.tailoring_records.find_one({"record_id": "r1"})["application"]
+    assert current()["status"] == "applied"
+    assert current()["applied_date"] == "2026-01-12"
+    assert not current().get("confirmation_pending")
+    gs.undo_auto_apply(USER, gs.list_activity(USER)[0]["suggestion_id"])
+    assert current()["confirmation_pending"] and current()["status"] == "draft"
+    assert current()["applied_date"] == "2026-01-12"

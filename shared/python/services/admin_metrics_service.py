@@ -265,6 +265,116 @@ def ops_health(window_hours: int = 24) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Users — search + detail (PII redacted by default; un-redact is audited)
 # ---------------------------------------------------------------------------
+def tracker_pipelines(emails=None):
+    """One summary per selected user, or a single platform summary under None.
+
+    The tracker is authoritative. Saved jobs and the automation ledger mirror
+    some of these rows and aren't extra applications. Keep only the latest
+    stage per owner and application. Prefer explicit application IDs over
+    posting IDs, then fall back to the individual record. Never infer identity
+    from a company and title.
+    """
+    from services.application_stages import STAGES
+
+    result = {key: {"total": 0, "in_progress": 0, "by_status": {},
+                    "reached_interview": 0, "reached_offer": 0, "last_updated_at": None}
+              for key in ([None] if emails is None else emails)}
+    if not result:
+        return result
+    match = {
+        "user_email": {"$in": emails} if emails is not None else {"$type": "string", "$ne": ""},
+        "deleted": {"$ne": True},
+        "application.status": {"$in": [*STAGES, "interview"]},
+    }
+    # Project before sorting. No resumes, notes or job descriptions in the
+    # intermediate results. Historical milestones survive a later rejection.
+    stages = [
+        {"$match": match},
+        {"$project": {
+            "user_email": 1,
+            "job": {"$switch": {
+                "branches": [
+                    {"case": {"$ne": [{"$ifNull": [field, ""]}, ""]}, "then": {kind: field}}
+                    for field, kind in (("$application.application_id", "application"),
+                                        ("$application_id", "application"),
+                                        ("$source_job_id", "posting"))
+                ],
+                "default": "$_id",
+            }},
+            "changed": {"$ifNull": ["$application.updated_at", "$created_at"]},
+            "status": "$application.status",
+            "offer": {"$cond": [{"$or": [
+                {"$eq": ["$application.status", "offer"]},
+                {"$ifNull": ["$application.stage_dates.offer", False]},
+            ]}, 1, 0]},
+            "interview": {"$cond": [{"$or": [
+                {"$in": ["$application.status", ["interview", "interviewing"]]},
+                {"$ifNull": ["$application.stage_dates.interviewing", False]},
+                {"$gt": [{"$size": {"$cond": [
+                    {"$isArray": "$application.interview_dates"},
+                    "$application.interview_dates", [],
+                ]}}, 0]},
+            ]}, 1, 0]},
+        }},
+        {"$sort": {"changed": -1, "_id": -1}},
+        {"$group": {
+            "_id": {"email": "$user_email", "job": "$job"},
+            "status": {"$first": "$status"}, "changed": {"$first": "$changed"},
+            "interview": {"$max": "$interview"}, "offer": {"$max": "$offer"},
+        }},
+        {"$group": {
+            "_id": {"email": "$_id.email" if emails is not None else None, "status": "$status"},
+            "count": {"$sum": 1}, "changed": {"$max": "$changed"},
+            "offers": {"$sum": "$offer"},
+            "interviews": {"$sum": {"$cond": ["$offer", 1, "$interview"]}},
+        }},
+    ]
+    for row in _db().tailoring_records.aggregate(stages, allowDiskUse=True):
+        summary = result[row["_id"]["email"]]
+        status = row["_id"]["status"]
+        if status == "interview":
+            status = "interviewing"
+        counts = summary["by_status"]
+        counts[status] = counts.get(status, 0) + row["count"]
+        summary["total"] += row["count"]
+        if status in ("applied", "interviewing"):
+            summary["in_progress"] += row["count"]
+        summary["reached_interview"] += row["interviews"]
+        summary["reached_offer"] += row["offers"]
+        changed = _iso(row.get("changed"))
+        if changed and changed > (summary["last_updated_at"] or ""):
+            summary["last_updated_at"] = changed
+    return result
+
+
+def user_resume_counts(emails):
+    """Bulk reads for the admin list, independent of the number of users."""
+    if not emails:
+        return {}
+    match = {"user_email": {"$in": emails}}
+    assets = _db().resume_assets.aggregate([
+        {"$match": match},
+        {"$group": {
+            "_id": "$user_email",
+            "base": {"$sum": {"$cond": [{"$eq": ["$owner_type", "user"]}, 1, 0]}},
+            "parsed": {"$max": {"$cond": [{"$eq": ["$parse_status", "parsed"]}, 1, 0]}},
+        }},
+    ])
+    sessions = _db().tailoring_records.aggregate([
+        {"$match": {**match, "deleted": {"$ne": True}, "source": {"$ne": "pipeline_stub"}}},
+        {"$group": {"_id": "$user_email", "sessions": {"$sum": 1}}},
+    ])
+    generated = _db().tailoring_records.aggregate([
+        {"$match": {**match, "versions.files.pdf.s3_key": {"$exists": True}}},
+        {"$group": {"_id": "$user_email", "generated": {"$sum": 1}}},
+    ])
+    counts = {}
+    for rows in (assets, sessions, generated):
+        for row in rows:
+            counts.setdefault(row["_id"], {}).update(row)
+    return counts
+
+
 def user_search(query: str, limit: int = 25) -> Dict[str, Any]:
     """Find users by email/name fragment. Results are PII-redacted for display
     but carry the real `email` as the actionable key (the admin already typed a

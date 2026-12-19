@@ -50,7 +50,15 @@ def get_user_limit(email: str) -> int:
         return DEFAULT_DAILY_LIMIT
     db = DBConnect().get_db()
     user = db.users.find_one({"email": email}, {"daily_tailor_limit": 1, "plan": 1})
-    if user and isinstance(user.get("daily_tailor_limit"), int) and user["daily_tailor_limit"] >= 0:
+    return limit_for_user_doc(user or {"email": email})
+
+
+def limit_for_user_doc(user: dict) -> int:
+    """Resolve the same limit when the admin list already has the user."""
+    email = user.get("email")
+    if not email:
+        return DEFAULT_DAILY_LIMIT
+    if isinstance(user.get("daily_tailor_limit"), int) and user["daily_tailor_limit"] >= 0:
         return user["daily_tailor_limit"]
     # Fall back to the plan-based tailor quota.
     try:

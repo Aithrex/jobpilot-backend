@@ -41,7 +41,9 @@ def db():
 
 
 @pytest.fixture()
-def app(db):
+def app(db, monkeypatch):
+    from utils import security
+    monkeypatch.setattr(security, "_rate_limiter", security.RateLimiter())
     return load_service_app("jobs")
 
 
@@ -261,3 +263,52 @@ class TestSharedCatalogIds:
 
     def test_future_sponsorship_does_not_unready_a_finished_onboarding(self):
         assert "requires_sponsorship_future" not in onb.READY_REQUIRED_FIELDS
+
+
+def test_async_answer_is_owner_scoped_and_writing_is_not_evidence(app, db, llm, monkeypatch):
+    from services import resume_service as jobs
+    dispatched = []
+    monkeypatch.setattr(jobs.ResumeService, "invoke_async", staticmethod(lambda *args: dispatched.append(args)))
+    llm.reply = {"variants": [GOOD, dict(GOOD, answer="I managed 999 people.")]}
+    data = {"question": "Why this company?", "facts": FACTS, "async": True,
+            "writing_samples": ["I like fixing checkout problems. My example says 999."]}
+    response = _post(app, data)
+    assert response.status_code == 202
+    jid = response.get_json()["job_id"]
+    svc = jobs.get_resume_service()
+    assert not llm.calls and svc.get_job(jid, "other@example.org") is None
+    assert "999" not in str(svc.resume_jobs.find_one({"job_id": jid}))
+    jobs._process_job(*dispatched.pop())
+    completed = svc.get_job(jid, USER)
+    assert completed["status"] == "completed"
+    assert completed["result"]["variants"] == [GOOD]
+    assert "I like fixing checkout problems" in llm.calls[0]["prompt"]
+    assert "writing_samples" in llm.calls[0]["prompt"]
+    assert "999" not in str(db.application_answers.find_one({"user_email": USER}))
+    assert _post(app, data).get_json()["cached"]
+    for change in ({"writing_samples": ["Different voice."]}, {"job_description": "Other work"},
+                   {"regenerate": True}, {"n_variants": 1}):
+        assert _post(app, {**data, **change}).status_code == 202
+    svc.resume_jobs.delete_many({"user_email": USER, "job_type": "apply_answer"})
+
+
+def test_bad_writing_samples_rejected_before_spend(app, llm, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("charged for invalid request")
+    monkeypatch.setattr(ent, "check_and_increment", forbidden)
+    for invalid in ("wrong", [42], ["x" * 1001], ["x"] * 4):
+        assert _post(app, {"question": "Why?", "facts": FACTS, "writing_samples": invalid}).status_code == 400
+    assert not llm.calls
+
+
+def test_empty_local_profile_uses_authenticated_brief_only(app, llm, monkeypatch):
+    from services import candidate_brief
+    data = {"question": "Why Acme?", "facts": [FACTS[-1]], "brief_only": True}
+    monkeypatch.setattr(candidate_brief, "get_brief", lambda email: None)
+    assert _post(app, data).status_code == 400
+    assert not llm.calls
+    server = {"id": "srv.skill[0]", "kind": "skill", "text": "Python"}
+    monkeypatch.setattr(candidate_brief, "get_brief", lambda email: {"hash": "abc", "facts": [server]})
+    llm.reply = {"variants": [{"answer": "I use Python.", "used_fact_ids": [server["id"]]}]}
+    res = _post(app, data)
+    assert res.status_code == 200 and res.get_json()["cited_facts"] == {server["id"]: "Python"}

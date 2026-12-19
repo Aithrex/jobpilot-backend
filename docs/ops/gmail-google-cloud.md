@@ -1,42 +1,39 @@
-# Gmail sync: what only the owner can do in Google Cloud
+# Gmail tracking and Google OAuth
 
-Written 2026-11-15 with the `fix/gmail-sync` change. The code now tells users
-the truth about each state. It cannot change the Google project. This page is
-the list of things that need the project owner, and what users see until each
-one is done.
+## Published client
 
-## Where things stand
+On 2026-12-19 the owner session showed project `500194612429` in Google Auth
+Platform as **External, In production**. The console counted **5 of 100
+OAuth users** at that check. Branding was verified and Data Access listed
+no declared scopes. This was a read-only inspection. No Google settings
+changed. Recheck the console for current counts.
 
-The Google OAuth consent screen for the Gmail client is in **Testing**
-(`infra/terraform/lambda.tf`, the `GMAIL_OAUTH_ENABLED` note). Testing has two
-effects, both Google's rules and neither something code can work around:
+This client does not use the Testing allowlist. Users choose Connect Gmail
+and consent at Google. Do not export registrations to Google or promise a
+seven-day expiry. Keep existing approvals dormant. Reconnect only when a
+token actually fails or a required permission is missing.
 
-1. **Only people on the test-user list can connect.** Anyone else is stopped on
-   Google's screen ("Access blocked"). The list holds at most 100 accounts.
-2. **Every connection ends 7 days after consent.** Google expires the refresh
-   token of a Testing app that asks for more than name, email and profile.
-   `gmail.readonly` is more than that.
+**Restricted-scope verification remains outstanding.** The backend requests
+`openid`, `email` and `https://www.googleapis.com/auth/gmail.readonly`.
+Google classifies [gmail.readonly as restricted](https://developers.google.com/workspace/gmail/api/auth/scopes).
+Review Data Access and the Verification Center with the owner before broader
+rollout, including Google's scope justification, demo and server-side data
+security assessment requirements. Branding approval alone does not verify
+the Gmail scope. [Google Auth Platform audience settings](https://support.google.com/cloud/answer/15549945?hl=en)
+explain the production user limit and Testing rules.
 
-The second one is why sync "stopped working" about once a week. Before this
-change the app kept saying "Gmail connected" while every sync failed.
+For access blocks, check the Gmail client's user limit, scope verification,
+Workspace policy, redirect URI and the independent feature switch. Ask for
+the error name only. Do not collect a callback URL, tokens or email content.
+The production Gmail access panel shows aggregate connections and scan health.
 
-## What users see until it is fixed
+## Deployment checks
 
-- Before connecting, the card says that Google will ask them to reconnect
-  after 7 days while Aspirely waits for Google's review.
-- After connecting, the card shows the date the connection ends.
-- When Google ends it, the next sync (manual, or the background one that now
-  runs every 30 minutes) marks the connection as needing a reconnect. The
-  tracker shows **Reconnect Gmail** instead of "connected". Reconnecting the
-  same mailbox continues from the last finished scan; it does not re-read 60
-  days.
-- A person who is not on the test-user list cannot connect at all. Google's
-  screen stops them, so Aspirely cannot explain it there. Keep the list
-  current, or expect support mail.
-
-## What to do, in order
-
-### 1. Today: confirm the server settings
+Compose loads `/etc/jobpilot/stack.env` for the API and worker. If an old
+runtime override says `GOOGLE_OAUTH_CONSENT_MODE=testing`, the owner must
+change it to `production` or unset it and recreate the services during the
+next rollout. `GMAIL_ACCESS_GATE` is ignored in production. This change does
+not enable the feature switch or modify any live settings.
 
 On the box (read-only, prints setting names and three non-secret values):
 
@@ -53,21 +50,61 @@ Expected:
 | `GOOGLE_OAUTH_REDIRECT_URI` | `https://aspirely.me/oauth/gmail/callback`, and the same string under **Authorized redirect URIs** on the OAuth client in Google Cloud. A mismatch fails on Google's screen with `redirect_uri_mismatch`. |
 | `GMAIL_TOKEN_ENCRYPTION_KEY` | Present, and **the same value AWS used**. Stored tokens were encrypted with it. Missing: Connect is hidden. Different: every existing connection fails to sync with "a problem on Aspirely's side" until the old value is restored (connections are deliberately not marked dead for this). |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | Present. These are the Gmail client, not the Google sign-in client. |
-| `GOOGLE_OAUTH_CONSENT_MODE` | Leave unset (means `testing`) until step 3 is done. |
+| `GOOGLE_OAUTH_CONSENT_MODE` | Use `production` or leave unset. Explicit `testing` reactivates tester gates. |
 
-After this branch is deployed, one command reports the same plus how the
-connections stand (read-only, no values):
+The worker also reports aggregate connection health without credentials.
 
 ```bash
 docker compose --env-file /etc/jobpilot/compose.env exec worker python -c \
   "from services.gmail_service import print_health; print_health()"
 ```
 
-### 2. Today: keep the test-user list current
+## Separate projects explicitly in Testing only
 
-Google Cloud console, project of the Gmail OAuth client, **Google Auth
-Platform > Audience > Test users**. Add the Google account of every person who
-should be able to connect. Remove nobody who is connected.
+Use these steps only for a separate Google client configured for Testing
+with `GOOGLE_OAUTH_CONSENT_MODE=testing`. These tools are disabled for
+the published Aspirely client.
+
+#### After registrations or during a periodic check
+
+1. In **Admin portal > Gmail access > Compare registered users**, paste the
+   current Google tester addresses and enter the quota already consumed. Use
+   an empty list and 0 only for a new, unused project.
+2. Select **Preview additions**. Review the proposed addresses, copy the batch
+   and add it in Google Cloud. Check which addresses Google accepted.
+3. Select **Clear** and clear your clipboard. For previously requested
+   addresses, **Mark as added** sends the requester an email. Do that only
+   after confirming the exact address in Google Cloud. The default `try` gate
+   lets a pre-added user connect without an Aspirely approval record.
+4. Recheck using a fresh Google snapshot next time. A preview never enrolls
+   testers, records approvals, sends email or grants mailbox access. Each user
+   still consents through Google.
+
+The preview uses active, verified Gmail registrations and verified Google
+sign-in identities matching the registered email. It prioritizes requests
+before older registrations, groups personal Gmail aliases, and skips known
+testers and connected accounts. Other domains and requests for a different
+address need review. The batch fits the remaining quota, using the larger of
+Google's consumed count and the combined number of known testers. Aspirely
+has no live view of Google's list. Keep the snapshot private and current.
+
+For an owner running from the backend checkout with configured DB access,
+the same comparison is available in the CLI. The first command only prints
+counts. The second creates a **new** comma-separated file in an existing
+private directory outside the workspace. Replace `12` with Google's current
+consumed count. Use one address per line or commas for the input.
+
+```bash
+python scripts/gmail_test_users.py
+python scripts/gmail_test_users.py --existing /private/current.txt --used 12 --output /private/additions.txt
+```
+
+Use `--include-custom-domains` only for manual review of additional verified
+addresses whose Google account status is unknown. Remove both private files
+after use. The local backend environment can target production. This planner
+performs reads only.
+
+#### Individual access requests
 
 Since 2026-11-16 everyone sees **Connect Gmail** (`GMAIL_ACCESS_GATE` unset
 means `try`). A person Google stops comes back to the tracker and is offered
@@ -81,69 +118,8 @@ means `try`). A person Google stops comes back to the tracker and is offered
    the next time they press Connect. Marking is optional under `try` (they can
    connect as soon as Google lists them) but it sends that email.
 
-The panel shows places used out of 100 and refuses another approval at the
-cap. Use **Record an address you already added** for anyone on Google's list
+The panel shows the number of recorded or connected addresses. Use
+**Record an address you already added** for anyone on Google's list
 who has not asked in the app. Anyone already connected is let through without
 a record. `GMAIL_ACCESS_GATE=invite` restores ask-first; `open` switches the
 asking off.
-
-Two things Google's pages say, worth knowing before the list fills:
-
-- A test user "consumes a project's test user quota once added". The page does
-  not say removing one frees the place, so treat the 100 as spent when used.
-- An app that is **In production but not verified** is also capped at 100 new
-  users, counted "over the entire lifetime of the project", and shows an
-  "unverified app" screen before consent. The 7-day expiry is described only
-  for Testing. So publishing without verification would end the weekly
-  reconnect and the hand-adding, at the price of that warning screen and the
-  same ceiling. Confirm on the Audience page before choosing; it is your call.
-
-### 3. Soon: publish the consent screen
-
-Same page, **Publishing status > Publish app** (Testing to In production).
-
-What I understand from Google's documentation, to be confirmed on that page
-before pressing the button:
-
-- The 7-day expiry applies to Testing. Publishing ends it for new consents.
-  Existing connections still end on their original date and need one more
-  reconnect.
-- Until verification is finished, a published app that asks for a restricted
-  scope shows Google's "unverified app" warning before consent and is capped
-  at 100 users.
-
-Then set `GOOGLE_OAUTH_CONSENT_MODE=production` in `/etc/jobpilot/stack.env`
-and restart the stack. That one setting removes the 7-day wording and the
-end date from the app. Do not set it while the screen is still in Testing: the
-app would stop warning people about an expiry that still happens.
-
-### 4. Required for a public launch: restricted-scope verification
-
-`gmail.readonly` is a restricted scope. Google requires, for an app that keeps
-that data on a server:
-
-- a verified domain, a homepage, and a privacy policy that states the Limited
-  Use commitments (the app's Privacy and Trust pages already carry them; check
-  they match what is submitted);
-- a written justification for the scope: read application emails to update the
-  user's own tracker, read-only, no sending, no deleting, no advertising use,
-  no human reading;
-- a demo video showing the consent screen with the client ID in the address
-  bar and the feature using the data;
-- a security assessment, **CASA Tier 2**, by a lab Google authorises, repeated
-  every year. This costs money and takes weeks; start it first.
-
-Submit from **Google Auth Platform > Verification Center**.
-
-A narrower scope would avoid the assessment only if the feature stopped
-reading message bodies, which is what the status detection uses. That is a
-product decision, not a configuration one.
-
-## What changed in the code (so the two lists are not confused)
-
-Fixed in `fix/gmail-sync`, no owner action needed: the dead-connection state
-and Reconnect, one press running the whole scan, background sync every 30
-minutes for connected users (`GMAIL_AUTO_SYNC_ENABLED=false` turns it off),
-the empty-tracker message, the tracker's "outcome needs review" 400, clear
-errors on connect, the encryption-key check, and the cleanup of abandoned
-consent attempts. Contract: `docs/specs/gmail-tracker-contract.md`.

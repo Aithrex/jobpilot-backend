@@ -1045,8 +1045,9 @@ def list_tailoring_records():
         db = DBConnect().get_db()
 
         if list_view:
+            tracker_filter = {"user_email": user_email, "deleted": {"$ne": True}}
             rows = list(db.tailoring_records.aggregate([
-                {"$match": {"user_email": user_email}},
+                {"$match": tracker_filter},
                 {"$sort": {"created_at": -1, "record_id": -1}},
                 {"$skip": offset},
                 {"$limit": limit + 1 if paginated else limit},
@@ -1055,7 +1056,7 @@ def list_tailoring_records():
             result = {"records": [serialize_list_row(r) for r in rows[:limit]]}
             if paginated:
                 result["next_offset"] = offset + limit if len(rows) > limit else None
-                result["total"] = db.tailoring_records.count_documents({"user_email": user_email})
+                result["total"] = db.tailoring_records.count_documents(tracker_filter)
             return jsonify(result), 200
 
         projection = {"_id": 0, "tailoring_source_snapshot": 0}
@@ -1418,6 +1419,8 @@ _STATUS_TO_OUTCOME = {
 def update_application(record_id):
     user_email = get_jwt_identity()
     data = request.get_json(force=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Expected an application update object"}), 400
 
     updates = {}
     status = data.get("status")
@@ -1438,12 +1441,16 @@ def update_application(record_id):
     was_status = existing_app.get("status")
 
     if status is not None:
-        if status not in _APPLICATION_STATUSES:
+        if not isinstance(status, str) or status not in _APPLICATION_STATUSES:
             return jsonify({"error": f"Invalid status. Must be one of {sorted(_APPLICATION_STATUSES)}"}), 400
         updates["application.status"] = status
-        # Stamp applied_at automatically when transitioning from draft → applied
-        if status == "applied":
-            updates["application.applied_at"] = updates.get("application.applied_at") or datetime.utcnow()
+        # A retry or a move back from Interviewing must not move the day
+        # the application was sent. An explicit correction below still wins.
+        if status == "applied" and not (existing_app.get("applied_at") or existing_app.get("applied_date")):
+            updates["application.applied_at"] = datetime.utcnow()
+        if status not in ("saved", "draft") and was_confirmation_pending:
+            updates["application.confirmation_pending"] = False
+            updates["application.batch_confirmation_pending"] = False
 
     # Apply-confirmation flag — accept a boolean under either key and write
     # both, so the canonical name and the legacy batch-only name never drift
@@ -1520,12 +1527,12 @@ def update_application(record_id):
             # Remember the first time this application reached the stage, so
             # the funnel can count an interview that later ended in a rejection.
             from services import application_stages
-            reached = application_stages.first_reached(
-                status, updates.get("application.applied_at") if status == "applied" else None)
+            sent = updates.get("application.applied_at", existing_app.get("applied_at"))
+            reached = application_stages.first_reached(status, sent if status == "applied" else None)
             if reached:
                 change["$min"] = reached
         result = db.tailoring_records.update_one(
-            {"record_id": record_id, "user_email": user_email},
+            {"record_id": record_id, "user_email": user_email, "deleted": {"$ne": True}},
             change,
         )
         if not result.matched_count:
@@ -1601,19 +1608,8 @@ def update_application(record_id):
             {"record_id": record_id, "user_email": user_email},
             {"application": 1, "_id": 0},
         )
-        app = record.get("application") or {}
-        for k in ("applied_at", "next_action_date", "updated_at"):
-            v = app.get(k)
-            if hasattr(v, "isoformat"):
-                app[k] = v.isoformat()
-        if "interview_dates" in app:
-            app["interview_dates"] = [
-                d.isoformat() if hasattr(d, "isoformat") else d
-                for d in (app["interview_dates"] or [])
-            ]
-        from services import application_stages
-        application_stages.serialize(app)
-        return jsonify({"application": app}), 200
+        # Keep PATCH and GET identical, including explicit UTC offsets.
+        return jsonify(serialize_list_row(record)), 200
     except Exception as e:
         logger.exception("Update application error: %s", e)
         return jsonify({"error": "Failed to update application"}), 500
@@ -4394,7 +4390,7 @@ def gmail_access_request():
         access = gmail_access_service.request_access(user_email, data.get("google_email"))
         return jsonify({"access": {"mode": gmail_service.consent_mode(), **access}}), 200
     except gmail_access_service.GmailAccessError as e:
-        return _gmail_error(str(e), e.code, 400)
+        return _gmail_error(str(e), e.code, 409 if e.code == "gmail_testers_disabled" else 400)
     except Exception as e:
         logger.exception("gmail access request error: %s", e)
         return _gmail_error("Your request could not be saved. Try again in a moment.",
