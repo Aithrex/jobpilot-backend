@@ -199,7 +199,8 @@ NORMALIZATION_VERSION = 4
 # v18: explicit level fields and parenthesized programming experience.
 # v19: physical engineering, prior internships, export rules and section boundaries.
 # v20: sales duties and registrations, physical engineering specialties.
-EXTRACTOR_VERSION = 20
+# v21: exclude years given in lieu of an education requirement.
+EXTRACTOR_VERSION = 21
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -2786,6 +2787,7 @@ def find_active_fresh(
     include_undated: bool = False,
     title_pattern: Optional[str] = None,
     exclude_families: Optional[Iterable[str]] = None,
+    senior_years_limit: Optional[int] = None,
     now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     """THE retrieval path: active + fresh, optionally by role family.
@@ -2907,6 +2909,11 @@ def find_active_fresh(
     exact = [b for b in (_safe_family(b, 20) for b in (seniorities or [])) if b]
     if exact:
         query["seniority"] = {"$in": exact} if len(exact) > 1 else exact[0]
+        if senior_years_limit is not None and "senior" not in exact:
+            # Keep the ordinary band query intact for callers with no years.
+            query["$or"] = [{"seniority": query.pop("seniority")},
+                            {"seniority": "senior", "requirements.jd.experience.min_years":
+                             {"$gte": 0, "$lte": min(4, senior_years_limit)}}]
     before = _safe_dt(posted_before) if posted_before is not None else None
     if before is not None:
         query["posted_at"] = {"$gte": cutoff, "$lt": before}

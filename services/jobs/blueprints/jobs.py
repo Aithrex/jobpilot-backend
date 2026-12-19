@@ -1282,8 +1282,9 @@ def tech_feed_coverage():
     banner without paying for it on every search.
     """
     try:
-        from services import tech_feed_service
+        from services import muse_webhook, tech_feed_service
         return jsonify({
+            "muse_workday": muse_webhook.coverage_status(),
             "coverage": tech_feed_service.coverage_block(),
             "source_health": tech_feed_service.source_health_block(),
         }), 200

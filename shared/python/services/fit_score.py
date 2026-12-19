@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.14"
+FIT_SCORE_VERSION = "fit-v2.15"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -139,7 +139,7 @@ FIT_SCORE_VERSION = "fit-v2.14"
 # been a backspace. Stored JD profiles are re-read by EXTRACTOR_VERSION 14.
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
-     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14"})
+     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -2571,6 +2571,13 @@ def _digits_for_number_words(blob: str) -> str:
         lambda m: m.group(1) + str(_NUMBER_WORDS[m.group(2)]), blob)
 
 
+# Remove only the price of substituting experience for a degree. Let both
+# readers see the same text so the statistical check cannot reinstate it.
+_DEGREE_SUBSTITUTE = re.compile(
+    rf"\b(?:or\s+)?(?:at least\s+)?(?:\d{{1,2}}|{_NUMBER_WORD})\s*\+?\s*years?\b"
+    r"[^.;\n\d]{0,70}\bin lieu of (?:a |an |the )?(?:[a-z']+\s+){0,3}degree\b", re.I)
+
+
 def _required_years(blob: str, *, preferred_fallback: bool = True) -> Optional[int]:
     """The posting's HEADLINE experience requirement, in years, or None.
 
@@ -2828,9 +2835,11 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         if rule["jd"].search(combined):
             licenses.append({"key": rule["key"], "label": rule["label"]})
 
-    required_years = _required_years(combined)
-    strict_years = _required_years(combined, preferred_fallback=False)
-    required_years, strict_years = _checked_years(jd_text, combined, required_years, strict_years)
+    experience_text = _DEGREE_SUBSTITUTE.sub("", jd_text) if "in lieu" in blob else jd_text
+    years_blob = combined if experience_text == jd_text else title_blob + "\n" + _norm(experience_text)
+    required_years = _required_years(years_blob)
+    strict_years = _required_years(years_blob, preferred_fallback=False)
+    required_years, strict_years = _checked_years(experience_text, years_blob, required_years, strict_years)
     reading = _read_level(title_blob, blob, required_years)
     if reading.minimum is not None and reading.minimum == int(reading.minimum):
         required_years = strict_years = int(reading.minimum)
@@ -3494,6 +3503,23 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
             align["detail"] = legacy_detail
             align["source"] = "legacy_families"
             align["cross_domain"] = tier == "unrelated"
+
+    # A weak taxonomy must not turn generic administrative overlap into
+    # strong occupational evidence. Require a positive signal on BOTH sides.
+    if tier == "unknown" and prof.get("families"):
+        family = effective_role_family(reqs, job_title)
+        technical = {"software_engineering", "devops", "data_engineering", "data_science",
+                     "security", "qa"}
+        other = {"accounting", "legal", "sales", "retail", "nursing", "allied_health",
+                 "social_work", "admin", "customer_support", "hr", "marketing"}
+        candidate = set(prof["families"])
+        conflict = ((family in other and candidate <= technical) or
+                    (family in technical and candidate <= other))
+        if conflict and not (RELATED_FAMILIES.get(family, set()) & candidate):
+            tier, weight = "unrelated", 0.08
+            align = dict(align, tier=tier, weight=weight, cross_domain=True,
+                         source="occupation_conflict",
+                         detail="The posting and your background describe different occupations.")
 
     # Skills can support a positive match when there is no title. They
     # cannot establish employment history or make another job ineligible.
@@ -4517,7 +4543,8 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
     loc_pts, loc_detail, location_bad, loc_known = _score_location(
         reqs, prof, job_location)
 
-    unrelated = unrelated and req_cov < 0.35
+    # Generic or incidental skill overlap cannot reverse an occupational conflict.
+    unrelated = unrelated and (req_cov < 0.35 or alignment.get("cross_domain"))
     constraints, license_ok = _hard_constraints(
         reqs, prof, severe_gap, location_bad, unrelated)
     edu_pts, edu_detail, edu_known = _score_education(reqs, prof, license_ok)

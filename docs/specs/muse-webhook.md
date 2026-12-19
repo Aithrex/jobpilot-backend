@@ -64,3 +64,32 @@ Use only known Workday board addresses and requisition paths. The registry deter
 The deterministic extractor reads the submitted text with section breaks. Existing personalization, eligibility, board snapshots and UI filters still apply. The sender cannot set a fit score. The dedicated endpoint accepts no applicant events and no raw HTML. Do not include personal information in free text.
 
 Run `python -m pytest tests/test_muse_webhook.py -q` from the backend with test dependencies. All database tests use mongomock.
+
+
+## Workday board progress
+
+After each completed scheduled pass, send one separate authenticated POST to the
+same receiver. Use the existing authentication and delivery headers with
+`X-Job-Event: workday.coverage` and the matching `Idempotency-Key`. Replace
+the example values with the actual state across the entire registry.
+
+```json
+{"event":"workday.coverage","event_id":"cov_123","idempotency_key":"cov:123",
+ "sent_at":"2026-12-19T22:00:00Z",
+ "coverage":{"registered":1958,"completed":400,"partial":300,"failed":80,
+ "restricted":2,"unvisited":1176,"measured_at":"2026-12-19T21:59:59Z"}}
+```
+
+Every board belongs to exactly one current state. Count a board as completed
+only after reaching the end of its applicable window, including empty results.
+Partial means more pages remain. Separate temporary failures from restricted
+boards. Unvisited means never attempted. Use actual UTC measurement time,
+within the previous day and no more than five minutes ahead. Keep the
+measurement, counts, key and event ID fixed across retries. Refresh sent_at
+and X-Timestamp together. HTTP 200 recorded or duplicate acknowledges receipt.
+Use an independent retry queue so reporting never blocks job delivery.
+
+Authenticated GET `/api/jobs/tech-feed/coverage` returns `muse_workday`
+alongside existing diagnostics. Visited equals registered minus unvisited.
+A report older than 45 minutes is stale. Missing measurements return
+`available: false`. The receiver retains reports for 30 days.

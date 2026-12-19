@@ -26,6 +26,7 @@ Mid + Senior was shown principal and director roles (30% of one feed).
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,7 @@ def for_user(user_email: str) -> Dict[str, Any]:
         db = DBConnect().get_db()
         email = str(user_email or "").strip().lower()
         prefs = db.user_preferences.find_one({"user_email": email},
-                                             {"experience_level": 1, "seniority": 1}) or {}
+                                             {"experience_level": 1, "seniority": 1, "target_roles": 1}) or {}
         preference = prefs.get("experience_level") or prefs.get("seniority")
         years = None
         early_career = False
@@ -129,7 +130,15 @@ def for_user(user_email: str) -> Dict[str, Any]:
                 [(e or {}).get("title") for e in
                  ((asset.get("structured") or {}).get("experience") or [])
                  if isinstance(e, dict)])
-        return resolve(preference, years, early_career=early_career)
+        view = resolve(preference, years, early_career=early_career)
+        targets = prefs.get("target_roles")
+        if isinstance(targets, list) and any(
+                re.search(r"\b(?:interns?|internships?|co[ -]?op)\b", t, re.I)
+                for t in targets if isinstance(t, str)):
+            # No levels means show everything. Do not narrow an unrestricted view.
+            if view["levels"] and "intern" not in view["levels"]:
+                view["levels"].insert(0, "intern")
+        return view
     except Exception as exc:  # pragma: no cover - never break the board
         logger.warning("experience_view: falling back to all levels (%s)", type(exc).__name__)
         return resolve(None, None)
