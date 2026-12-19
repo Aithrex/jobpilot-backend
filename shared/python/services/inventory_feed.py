@@ -258,11 +258,11 @@ def title_phrases(titles: Iterable[str], cap: int = 40) -> List[str]:
     return out
 
 
-def title_pattern(titles: Iterable[str]) -> str:
+def title_pattern(titles: Iterable[str], *, cap: int = 40) -> str:
     """One case-insensitive regex matching any of `title_phrases`, words in
     order with punctuation or a seniority word between them ("Data Engineer",
     "Sr. Data Engineer II", "Data - Engineer"), never inside another word."""
-    phrases = title_phrases(titles)
+    phrases = title_phrases(titles, cap=cap)
     if not phrases:
         return ""
     gap = (r"[^a-z0-9+#]+(?:(?:sr|senior|jr|junior|lead|principal|staff|[1-4]|i{1,3}|iv)"
@@ -335,10 +335,12 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
             logger.warning("inventory_feed: additional candidates unavailable (%s)", type(exc).__name__)
             return []
 
-    limit = CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE
+    # A full all-level window plus the old slices still cut through a
+    # senior/staff search. Give the independent level read its own headroom.
+    limit = 2 * (CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE)
     own = read(role_families=families, limit=limit)
     targets = []
-    pattern = title_pattern(titles)
+    pattern = title_pattern(titles, cap=52)
     if pattern:
         targets = read(exclude_families=families, title_pattern=pattern, limit=TITLE_SLICE)
         undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
@@ -364,7 +366,8 @@ def _supported_match(row: Dict[str, Any], *, require_alignment: bool = False) ->
 OWN_LEVEL_KEEP = int(os.getenv("FEED_INVENTORY_OWN_LEVEL_KEEP", "600") or 600)
 
 
-def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str) -> List[Dict[str, Any]]:
+def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str, *,
+                           allow_overflow: bool = False) -> List[Dict[str, Any]]:
     """`rows[:GLOBAL_KEEP]`, except that a row at the USER'S OWN LEVEL is not
     cut while a lower-ranked row at a level they filter away is kept.
 
@@ -374,8 +377,8 @@ def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str) -> List[
     (2026-10-07), 40 to 900 rows in a user's own view sat past the cap, 19 of
     them roles independently found on employers' own boards.
 
-    Reserve space for confirmed matches in the user's view first. Keep
-    the overall cap to protect the snapshot and poll response size limits.
+    For You can carry additional full matches in the user's view. Its
+    final, enriched response is limited by bytes before it is stored.
     """
     head, overflow = rows[:GLOBAL_KEEP], rows[GLOBAL_KEEP:]
     if not overflow or not user_email or OWN_LEVEL_KEEP <= 0:
@@ -383,7 +386,7 @@ def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str) -> List[
     try:
         from services import experience_view
         view = set((experience_view.for_user(user_email) or {}).get("levels") or [])
-        if not view:
+        if not view and not allow_overflow:
             return head
         band_view = experience_view._VIEW_OF_BAND
 
@@ -391,9 +394,12 @@ def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str) -> List[
             return band_view.get(str(row.get("seniority") or ""))
 
         # Reserve space for supported matches before filling any level's
-        # remaining seats. Preserve score order and the total response cap.
-        visible = view | {None}
-        priority = [r for r in rows if view_of(r) in visible and _supported_match(r)]
+        # remaining seats. Preserve score order when the board overflows.
+        visible = (view or set(band_view.values())) | {None}
+        priority = [r for r in rows if view_of(r) in visible and _supported_match(r)
+                    and r.get("sponsorship") != "refused"]
+        if allow_overflow and len(priority) > GLOBAL_KEEP:
+            return priority
         if priority:
             protected = {id(r) for r in priority[:GLOBAL_KEEP]}
             rest = [r for r in rows if id(r) not in protected]
@@ -522,6 +528,18 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
     if seniority in (None, "", "unknown"):
         seniority = _requirements_level(doc.get("requirements"), doc.get("title_raw"),
                                         doc.get("employer_name")) or seniority
+    requirements = doc.get("requirements") or None
+    # A bank can publish the same requisition under different legal names.
+    # Correct corporate ranks before deduplication so any copy scores alike.
+    if seniority in ("executive", "director") and not doc.get("level_evidence"):
+        from services import employer_display, fit_score
+        employer = doc.get("employer_name")
+        company = employer_display.correct_name(employer) or employer
+        if fit_score.bank_title_level(doc.get("title_raw"), company):
+            seniority = fit_score.level_with_employer(
+                seniority, doc.get("title_raw"), company, (requirements or {}).get("required_years"))
+            if requirements:
+                requirements = dict(requirements, job_level=seniority)
     row = {
         # The canonical inventory id, so a tab row can be tailored against and
         # pinned by the same reference the guest path and applications use.
@@ -577,7 +595,7 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         "dedupe_group_id": doc.get("dedupe_group_id") or doc.get("job_id") or "",
         "variant_group_id": doc.get("variant_group_id") or "",
         "tech": doc.get("tech") or None,
-        "_requirements": doc.get("requirements") or None,
+        "_requirements": requirements,
     }
     # When the crawler first saw it: what "New since your last visit" compares
     # against `board_snapshot.load()["seen_through"]`.
@@ -1194,6 +1212,13 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # the feed's binding constraint, not the ranking), and reusing the same
     # object for scoring means the resume is loaded and analysed once.
     profile = _build_profile(user_email, skills, resume_years)
+    # The saved search can predate a change in preferences, and generated
+    # titles can omit a declared role. Allow all 12 targets alongside the
+    # 40 search phrases, only for the personalized board.
+    if all_geos and user_email and profile:
+        declared = [role for entry in profile.get("_profiles") or []
+                    for role in (entry.get("profile") or {}).get("declared_target_roles") or []]
+        titles = list(dict.fromkeys(declared + titles))
     # UNION of every resume's families, not the active resume's. Same reasoning
     # as the docstring above — retrieval that is too tight reads as an empty
     # market — except the pool was additionally narrowed to whichever file
@@ -1340,12 +1365,20 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         from services import fit_score
         allowed = set(families)
         outside = {d["job_id"] for d in title_extra if d.get("role_family") not in allowed}
+        pattern = title_pattern(titles, cap=52) if personalized and outside else ""
+        preferred = re.compile(pattern, re.I) if pattern else None
 
         def _in_family(row: Dict[str, Any]) -> bool:
             if personalized and _supported_match(row, require_alignment=True):
                 return True
-            fam = fit_score.classify_role(row.get("title") or "")
-            return row.get("job_id") not in outside and (fam is None or fam in allowed)
+            title = row.get("title") or ""
+            fam = fit_score.classify_role(title)
+            if row.get("job_id") in outside:
+                # A JD keyword can put an unclassified title under the wrong
+                # occupation. Require the actual search phrase and a real fit.
+                return bool(preferred and preferred.search(title) and _supported_match(row)
+                            and (fam is None or fam in allowed))
+            return fam is None or fam in allowed
 
         rows = [r for r in rows if _in_family(r)]
     if LOCATION_ROLLUP:
@@ -1362,9 +1395,14 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         -(j.get("match_score") or 0),
         -_tie_break(j),
         j.get("days_ago") if j.get("days_ago") is not None else 99))
-    # US cards are capped exactly as before; the board's other countries are
-    # kept apart, best first, so they can never push a US card out.
-    rows = (_cap_keeping_own_level([r for r in rows if r.get("geo_us", True)], user_email)
+    # Establish explicit refusals before reserving space for default-view matches.
+    try:
+        _attach_sponsorship(rows)
+        _sponsorship_from_stored_requirements(rows)
+    except Exception as exc:  # pragma: no cover - enrichment is best effort
+        logger.warning("inventory_feed: sponsorship skipped: %s", type(exc).__name__)
+    rows = (_cap_keeping_own_level([r for r in rows if r.get("geo_us", True)], user_email,
+                                   allow_overflow=personalized)
             + [r for r in rows if r.get("geo_us") is False][:INTL_KEEP])
 
     _attach_feasibility(rows, skills, resume_years)
@@ -1373,8 +1411,6 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         -(j.get("match_score") or 0),
         j.get("days_ago") if j.get("days_ago") is not None else 99))
     try:
-        _attach_sponsorship(rows)
-        _sponsorship_from_stored_requirements(rows)
         _demote_unreachable_sponsors(rows, user_email)
     except Exception as exc:  # pragma: no cover - enrichment is best effort
         logger.warning("inventory_feed: sponsorship skipped: %s", type(exc).__name__)

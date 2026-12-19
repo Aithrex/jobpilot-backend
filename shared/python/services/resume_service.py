@@ -96,7 +96,8 @@ JD_PROMPT_CHARS = _env_int("JD_PROMPT_CHARS", 20_000)
 POLL_RESULT_MAX_BYTES = _env_int("POLL_RESULT_MAX_BYTES", 12_000_000)
 
 
-def fit_feed_result(result: Any, max_bytes: int = POLL_RESULT_MAX_BYTES) -> Any:
+def fit_feed_result(result: Any, max_bytes: int = POLL_RESULT_MAX_BYTES, *,
+                    personalized: bool = False) -> Any:
     """A feed result that fits the poll response, losing its WEAKEST cards.
 
     Cards from the last two days go last: Today and Yesterday are the windows
@@ -114,6 +115,9 @@ def fit_feed_result(result: Any, max_bytes: int = POLL_RESULT_MAX_BYTES) -> Any:
     jobs = result["jobs"]
     sizes = [len(json.dumps(j, default=str)) + 2 for j in jobs]
 
+    if personalized:
+        from services import inventory_feed
+
     def _weakest(i: int) -> Tuple[int, float, float]:
         row = jobs[i] if isinstance(jobs[i], dict) else {}
         try:
@@ -124,12 +128,17 @@ def fit_feed_result(result: Any, max_bytes: int = POLL_RESULT_MAX_BYTES) -> Any:
         if not isinstance(days, (int, float)):
             days = row.get("first_seen_days_ago")
         days = days if isinstance(days, (int, float)) else 999
+        if (personalized and row.get("geo_us", True) and row.get("sponsorship") != "refused"
+                and inventory_feed._supported_match(row)):
+            return (2, score, -days)
         return (1 if days <= 1 else 0, score, -days)
 
     drop: set = set()
     freed = 0
+    # Leave room for trim metadata and refreshed counts on personalized results.
+    budget = max_bytes - 256 if personalized else max_bytes
     for i in sorted(range(len(jobs)), key=_weakest):
-        if freed >= total - max_bytes:
+        if freed >= total - budget:
             break
         drop.add(i)
         freed += sizes[i]
@@ -137,6 +146,10 @@ def fit_feed_result(result: Any, max_bytes: int = POLL_RESULT_MAX_BYTES) -> Any:
     out["jobs"] = [j for i, j in enumerate(jobs) if i not in drop]
     out["trimmed_for_size"] = {"dropped": len(drop), "kept": len(out["jobs"]),
                                "max_bytes": max_bytes}
+    if personalized:
+        out["total"] = len(out["jobs"])
+        out["window_counts"] = inventory_feed._window_counts(
+            [j for j in out["jobs"] if j.get("geo_us", True)])
     logger.warning("feed result trimmed for the poll response: %d of %d cards dropped "
                    "(%d bytes over %d)", len(drop), len(jobs), total, max_bytes)
     return out
@@ -1454,7 +1467,11 @@ def run_board_source(job_type: str, payload: Dict[str, Any],
         else:
             result = run(live_payload, partial_cb=partial_cb)
             _score_live_result(result, email)
-    return _stamp_job_logos(_apply_employer_policy(result, email))
+    result = _stamp_job_logos(_apply_employer_policy(result, email))
+    if payload.get("board") == "for_you" and isinstance(result, dict) and result.get("served_from") == "inventory":
+        # The async job and the snapshot both store this result before polling.
+        return fit_feed_result(result, max_bytes=POLL_RESULT_MAX_BYTES, personalized=True)
+    return result
 
 
 def _mnc_live_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:

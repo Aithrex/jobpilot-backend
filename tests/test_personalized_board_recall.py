@@ -159,3 +159,81 @@ def test_missing_family_lookup_keeps_original_board(board, monkeypatch):
 
     monkeypatch.setattr(inv, "find_active_fresh", fail_secondary)
     assert _ids() == {"base"}
+
+
+def test_overflow_keeps_additional_supported_matches_within_view(board, monkeypatch):
+    monkeypatch.setattr(feed, "GLOBAL_KEEP", 2)
+    for key in ["a", "b", "c"]:
+        board(key, "Software Engineer")
+    board("senior", "Software Engineer", level="senior")
+    assert _ids() == {"a", "b", "c"}
+
+
+def test_broad_search_recovers_older_own_level_roles_without_title_overlap(board, monkeypatch):
+    monkeypatch.setattr(feed, "OWN_LEVEL_SLICE", 1)
+    monkeypatch.setattr(feed, "TITLE_SLICE", 1)
+    for i in range(7):
+        board("job" + str(i), "Backend Platform Developer", age=1+i)
+    assert _ids() == {"job" + str(i) for i in range(7)}
+
+
+def test_unknown_alignment_needs_full_eligible_title_evidence(board, monkeypatch):
+    board("match", "React Developer", "other")
+    board("unrelated", "React Developer", "other")
+    board("teaser", "React Developer", "other", body_state="teaser")
+    board("other", "Shipping Manager", "operations")
+    board("cross", "React Developer", "other")
+    original = feed._score_rows
+
+    def score(rows, *args, **kwargs):
+        original(rows, *args, **kwargs)
+        for row in rows:
+            if row["tenant"] != "unrelated":
+                row["fit"]["role_alignment"] = {"tier": "unknown",
+                                                 "cross_domain": row["tenant"] == "cross"}
+
+    monkeypatch.setattr(feed, "_score_rows", score)
+    assert _ids() == {"match"}
+
+
+def test_bank_title_uses_resolved_employer_before_scoring(board, monkeypatch):
+    board("bank", "Software Engineer - Vice President", level="executive")
+    col = inv._db().job_postings
+    col.update_one({"tenant": "bank"}, {"$set": {"employer_name": "NUTMEG CONTAINER CORPORATION",
+                   "requirements.job_level": "executive", "requirements.required_years": 5}})
+    seen = []
+    original = feed._score_rows
+
+    def inspect(rows, *args, **kwargs):
+        seen.extend((r["company"], r["seniority"], r["_requirements"]["job_level"]) for r in rows)
+        original(rows, *args, **kwargs)
+
+    monkeypatch.setattr(feed, "_score_rows", inspect)
+    assert _ids() == {"bank"}
+    assert seen == [("JPMorgan Chase", "senior", "senior")]
+    assert col.find_one({"tenant": "bank"})["requirements"]["job_level"] == "executive"
+
+
+def test_personal_overflow_is_bounded_before_an_async_job_can_be_saved(monkeypatch):
+    from services import resume_service as rs
+    import json
+
+    cards = [{"job_id": str(i), "match_score": 83, "geo_us": True, "days_ago": 4,
+              "fit": {"eligibility": "eligible"}, "pad": "x" * 900} for i in range(3)]
+    cards.append(dict(cards[0], job_id="other", geo_us=False, days_ago=0))
+    result = {"jobs": cards, "total": 4, "ok": True, "policy": {}, "served_from": "inventory"}
+    monkeypatch.setattr(rs, "_feed_from_inventory", lambda *args: result)
+    monkeypatch.setattr(rs, "_stamp_job_logos", lambda value: value)
+    monkeypatch.setattr(rs, "POLL_RESULT_MAX_BYTES", 3700)
+    got = rs.run_board_source("career_pages", {"user_email": EMAIL, "board": "for_you"})
+    assert len(json.dumps(got)) <= 3700
+    assert [r["job_id"] for r in got["jobs"]] == ["0", "1", "2"]
+    assert got["total"] == 3 and got["window_counts"]["d7"] == 3
+
+
+def test_declared_target_is_searched_even_if_missing_from_generated_titles(board, monkeypatch):
+    board("optics", "Assistant Engineer - Optical Solutions", "marketing")
+    monkeypatch.setattr(feed, "_build_profile", lambda *args: {"_profiles": [
+        {"profile": {"families": {"software_engineering"},
+                     "declared_target_roles": ["Assistant Engineer"]}}]})
+    assert _ids() == {"optics"}
