@@ -4471,12 +4471,16 @@ def score(resume: Dict[str, Any], job: Dict[str, Any],
     CURRENT `FIT_SCORE_VERSION`; anything older falls through to a live extract,
     which keeps a scorer upgrade from silently serving stale semantics.
     """
-    job = job or {}
+    prof = profile if profile is not None else build_resume_profile(resume or {})
+    return _score_prepared(prof, **_prepare_job(job or {}))
+
+
+def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve requirements and role taxonomy once per posting, independent of the candidate."""
     jd_text = str(job.get("description") or job.get("jd_text") or "")
     job_title = str(job.get("title") or "")
     job_location = str(job.get("location") or "")
 
-    prof = profile if profile is not None else build_resume_profile(resume or {})
     reqs = _precomputed_requirements(job.get("requirements"))
     if reqs is None:
         reqs = extract_requirements(jd_text, job_title)
@@ -4489,10 +4493,16 @@ def score(resume: Dict[str, Any], job: Dict[str, Any],
     if preferred_only:
         reqs = dict(reqs, required_years=None, job_level=title_level(job_title))
 
+    return dict(job=job, reqs=reqs, job_title=job_title, job_location=job_location,
+                years=years, preferred_only=preferred_only, job_tax=job_taxonomy(job, reqs, job_title))
+
+
+def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str, Any],
+                    job_title: str, job_location: str, years: Dict[str, Any],
+                    preferred_only: bool, job_tax: Dict[str, Any]) -> Dict[str, Any]:
     required = reqs.get("required_skills") or []
     preferred = reqs.get("preferred_skills") or []
 
-    job_tax = job_taxonomy(job, reqs, job_title)
     role_pts, role_detail, unrelated, alignment = _score_role(
         reqs, prof, job_title, job_tax)
     req_cov, req_covered, req_missing = _coverage(required, prof)
@@ -4817,12 +4827,7 @@ def _batch_meta(prof: Dict[str, Any]) -> Dict[str, Any]:
 # the honest one — "can this candidate do this job" is a question about the
 # person, not about which file is currently pinned.
 #
-# Cost is bounded two ways: `MAX_SCORING_RESUMES` caps the fan-out, and the
-# built profiles are memoized on the resume-set FINGERPRINT (the same one
-# `job_title_seed` uses), so the profiles are rebuilt only when a resume is
-# added, removed or re-parsed — never per request.
-
-MAX_SCORING_RESUMES = int(os.environ.get("FIT_MAX_SCORING_RESUMES", "") or 6)
+# Reuse profiles across requests and the posting analysis across profiles.
 
 # (user_email, fingerprint) -> [{resume_id, filename, profile}]. Module scope so
 # a warm Lambda container and the long-lived ingest process both reuse it. Only
@@ -4889,25 +4894,21 @@ def load_profiles_for_user(user_email: str) -> List[Dict[str, Any]]:
     if fp and target_roles:
         fp = fp + ":" + hashlib.sha1(
             "\x00".join(target_roles).encode("utf-8", "replace")).hexdigest()[:12]
-    key = (user_email, fp)
+    try:
+        active_id = resume_access.get_active_resume_id(user_email) or ""
+    except Exception:
+        active_id = ""
+    key = (user_email, f"{fp}:{active_id}")
     if fp:
         hit = _profiles_cache_get(key)
         if hit is not None:
             return hit
 
-    active_id = ""
-    try:
-        from services import resume_access as _ra
-        active_id = _ra.get_active_resume_id(user_email) or ""
-    except Exception:
-        active_id = ""
-
-    # Active first, then newest-parsed (list_parsed_assets already sorts by
-    # parsed_at desc), so the cap drops the STALEST resumes, never the pinned one.
+    # The active resume wins ties, followed by the most recently parsed.
     ordered = sorted(assets, key=lambda a: str(a.get("resume_id") or "") != active_id)
 
     built: List[Dict[str, Any]] = []
-    for asset in ordered[:max(1, MAX_SCORING_RESUMES)]:
+    for asset in ordered:
         structured = asset.get("structured")
         if not isinstance(structured, dict) or not structured:
             continue
@@ -4981,12 +4982,22 @@ def score_one_best(
         return None
     best: Optional[Dict[str, Any]] = None
     best_score = -1
+    posting = dict(job or {})
+    posting.setdefault("description", jd_text)
+    posting.setdefault("title", title)
+    if location:
+        posting.setdefault("location", location)
+    try:
+        prepared = _prepare_job(posting)
+    except Exception as exc:
+        logger.warning("fit_score: posting analysis failed: %s", type(exc).__name__)
+        return None
     for entry in profiles:
         try:
-            verdict = score_one(
-                jd_text=jd_text, title=title, job=job,
-                profile=entry.get("profile"), location=location,
-            )
+            profile = entry.get("profile")
+            if profile is None:
+                profile = _profile_from_skills([], None, None)
+            verdict = _score_prepared(profile, **prepared)
         except Exception as exc:
             logger.warning("fit_score: scoring failed for resume %s: %s",
                            entry.get("resume_id"), type(exc).__name__)
