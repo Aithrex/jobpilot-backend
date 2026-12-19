@@ -290,6 +290,26 @@ def _ingest(db, job, now):
     return "created" if result["created"] else "updated"
 
 
+def _refresh_stored(db, counts, deadline):
+    """Use spare worker time to refresh stale Muse profiles from our own JD store.
+
+    Workday crawl shards do not revisit these boards. Reuse the shard reader
+    and its content-hash guard without changing listing freshness or fetching
+    a Workday URL. Only consider previously parsed, active Muse documents.
+    """
+    if time.monotonic() >= deadline or worker.REREAD_PER_SHARD <= 0:
+        return
+    stale = {"source": worker.SOURCE_WORKDAY, "origin": "muse",
+             "status": inventory.STATUS_ACTIVE, "body_state": worker.BODY_FULL,
+             "requirements.extractor_version": {"$lt": inventory.EXTRACTOR_VERSION}}
+    projection = {"source_job_id": 1, "content_hash": 1, "title_raw": 1,
+                  "description_ref": 1, "description_text": 1}
+    docs = db.job_postings.find(stale, projection, max_time_ms=3000).limit(
+        min(60, worker.REREAD_PER_SHARD))
+    worker._reread_stored(worker.SOURCE_WORKDAY, [(d, d["title_raw"]) for d in docs],
+                          deadline=deadline, stop=None, counts=counts, now=datetime.now(UTC))
+
+
 def drain():
     """A durable inbox. Claim one item at a time and recover expired leases."""
     if _mode()[0] != "on":
@@ -325,4 +345,8 @@ def drain():
                 unset["job"] = ""
         events.update_one({"_id": item["_id"], "lease": lease},
                           {"$set": fields, "$unset": unset})
+    try:
+        _refresh_stored(db, counts, min(deadline, time.monotonic() + 15))
+    except Exception as exc:
+        logger.warning("Muse stored requirement refresh failed (%s)", type(exc).__name__)
     return dict(counts)

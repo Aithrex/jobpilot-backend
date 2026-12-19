@@ -321,6 +321,60 @@ def test_registered_site_named_apply_is_not_application_form(app, db, event, mon
     assert send(app, event).status_code == 400
 
 
+def test_muse_stored_license_and_stale_refresh(app, db, event, monkeypatch):
+    from services import fit_score
+    job = event["job"]
+    job.update(title="Regional Sales Consultant", description=(
+        "What you'll do:\nMake sales calls and develop sales strategy.\n"
+        "Qualifications:\nRegistered with Series 7 & 63 or 66 licenses"))
+    assert send(app, event).status_code == 202
+    assert drain()["created"] == 1
+    doc = db.job_postings.find_one()
+    resume = {"skills": ["Salesforce", "Prospecting"], "experience": [{"title": job["title"]}]}
+
+    def stored_score():
+        req = db.job_postings.find_one()["requirements"]
+        return fit_score.score(resume, {"title": job["title"], "requirements": req})
+
+    assert stored_score()["eligibility"] == fit_score.INELIGIBLE
+    resume["certifications"] = ["Series 7", "Series 66"]
+    assert stored_score()["eligibility"] == fit_score.ELIGIBLE
+    db.job_postings.update_one({"_id": doc["_id"]}, {"$set": {
+        "requirements.extractor_version": inventory.EXTRACTOR_VERSION - 1,
+        "requirements.licenses": []}})
+    monkeypatch.setattr(inventory, "stored_description", lambda *_: job["description"])
+    assert drain()["reread_parsed"] == 1
+    updated = db.job_postings.find_one()
+    assert updated["requirements"]["licenses"] == doc["requirements"]["licenses"]
+    assert updated["last_seen_at"] == doc["last_seen_at"]
+    assert "reread_parsed" not in drain()
+
+
+@pytest.mark.parametrize("title,body,prior,expected", [
+    ("Principal Engineer, Analog Design Engineering", "Analog circuits.", "software_engineering",
+     "hardware_engineering"),
+    ("Customer Engineer", "As a Field Service Engineer, maintain semiconductor equipment.",
+     "software_engineering", "hardware_engineering"),
+    ("Senior .NET Developer", "Develop C# APIs.", "other", "software_engineering"),
+])
+def test_muse_upgrade_updates_retrieval_and_scoring_together(app, db, event, title, body, prior, expected):
+    from services import fit_score
+    event["job"].update(title=title, description=body + "\n" + BODY)
+    assert send(app, event).status_code == 202
+    drain()
+    doc = db.job_postings.find_one()
+    db.job_postings.update_one({"_id": doc["_id"]}, {"$set": {
+        "role_family": prior, "requirements.extractor_version": inventory.EXTRACTOR_VERSION - 1,
+        "tech.role_families": ["technical_leadership"]}})
+    assert drain()["reread_parsed"] == 1
+    new = db.job_postings.find_one()
+    assert new["role_family"] == expected
+    assert fit_score.effective_role_family(new["requirements"], title) == expected
+    if expected == "hardware_engineering":
+        assert "technical_leadership" not in new["tech"]["role_families"]
+        assert new["requirements"]["physical_specialty"]
+
+
 def test_muse_postings_are_not_sent_to_outbound_probes(app, db, event):
     assert send(app, event).status_code == 202
     drain()

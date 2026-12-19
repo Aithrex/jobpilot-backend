@@ -63,7 +63,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-TAXONOMY_VERSION = "tech-tax-1.3.0"
+TAXONOMY_VERSION = "tech-tax-1.3.1"
 
 # ---------------------------------------------------------------------------
 # Scopes
@@ -2490,6 +2490,21 @@ def classify(
                         if s not in set(required_skills)]
     result.skills_required = required_skills[:30]
     result.skills_preferred = preferred_skills[:20]
+
+    specialty = req.get("physical_specialty") or _fs.physical_engineering_specialty(
+        _fs._norm(raw_title), desc_text.lower())
+    if specialty in {"physical_engineering", "analog_mixed_signal", "hardware_engineering"}:
+        result.classification_confidence = 0.85
+        result.classification_evidence = [_ev("physical_engineering_discipline", "role", specialty)]
+        if specialty == "physical_engineering":
+            result.tech_scope = SCOPE_NON_TECH
+        else:
+            result.tech_scope = FAMILY_SCOPE[F_SEMICONDUCTOR]
+            result.role_family = F_SEMICONDUCTOR
+            result.role_families = [F_SEMICONDUCTOR]
+            result.role_specialties = [specialty]
+            result.occupation_codes = list(SPECIALTY_OCCUPATION_CODES.get(specialty, ()))
+        return result
 
     # ---- 1. positive specialty matches on the TITLE ------------------------
     spanned: List[Tuple[str, str, str, int, int]] = []

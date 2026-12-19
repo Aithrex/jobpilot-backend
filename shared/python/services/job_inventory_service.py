@@ -198,7 +198,8 @@ NORMALIZATION_VERSION = 4
 # `level_estimate` was never shown. One more stored-body re-read fills it in.
 # v18: explicit level fields and parenthesized programming experience.
 # v19: physical engineering, prior internships, export rules and section boundaries.
-EXTRACTOR_VERSION = 19
+# v20: sales duties and registrations, physical engineering specialties.
+EXTRACTOR_VERSION = 20
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -1954,11 +1955,12 @@ def mark_requirements_parsed(
         "required_years": payload.get("required_years"),
         "required_degree_level": int(payload.get("required_degree_level") or 0),
         "role_family": _safe_family(payload.get("role_family")) or None,
+        "physical_specialty": _safe_family(payload.get("physical_specialty")) or None,
         "job_level": _safe_family(payload.get("job_level"), 20) or None,
         "industries": _safe_skills(payload.get("industries"), limit=20),
         "work_mode": _safe_key(payload.get("work_mode"), 20),
         "licenses": [
-            {"key": _safe_key(l.get("key"), 40), "label": _safe_str(l.get("label"), 80)}
+            {"key": _safe_family(l.get("key"), 40), "label": _safe_str(l.get("label"), 80)}
             for l in (licenses if isinstance(licenses, list) else [])[:10]
             if isinstance(l, dict)
         ],
@@ -2005,8 +2007,15 @@ def mark_requirements_parsed(
     job_level = stored["job_level"]
     # Also repair old title classifications on a hash-guarded stored-body
     # re-read. A body-only family still cannot replace a title classification.
+    if stored["physical_specialty"] and body_family == "hardware_engineering":
+        from services import tech_taxonomy
+        tech = tech_taxonomy.classify(doc.get("title_raw"), requirements=stored).to_doc()
+        for field in ("tech_scope", "role_family", "role_families", "role_specialties",
+                      "occupation_codes", "classification_confidence",
+                      "classification_evidence", "taxonomy_version"):
+            update["tech." + field] = tech[field]
     if (body_family == "hardware_engineering" and doc.get("role_family") == "software_engineering"
-            and _fs.classify_role(doc.get("title_raw")) == body_family):
+            and (stored["physical_specialty"] or _fs.classify_role(doc.get("title_raw")) == body_family)):
         update["role_family"] = body_family
     if body_family or job_level:
         if body_family and doc and (doc.get("role_family") or "other") == "other" \
