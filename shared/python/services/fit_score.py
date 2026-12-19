@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.12"
+FIT_SCORE_VERSION = "fit-v2.13"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -139,7 +139,7 @@ FIT_SCORE_VERSION = "fit-v2.12"
 # been a backspace. Stored JD profiles are re-read by EXTRACTOR_VERSION 14.
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
-     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12"})
+     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13"})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -158,6 +158,7 @@ COMPONENT_MAX: Dict[str, int] = {
 CONSTRAINT_CAPS: Dict[str, int] = {
     "unrelated_role": 30,
     "license_missing": 40,
+    "registration_unverified": 64,  # Below "good match" until confirmed.
     "clearance_missing": 40,
     "work_authorization_conflict": 45,
     "severe_experience_gap": 50,
@@ -637,8 +638,14 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "benefits administration": ["benefits administration", "open enrollment"],
     # --- sales / marketing / support -------------------------------------
     "crm": ["crm", "salesforce", "hubspot"],
-    "lead generation": ["lead generation", "prospecting", "cold calling", "outbound"],
-    "account management": ["account management", "client relationship",
+    "sales strategy": ["sales strategy", "sales strategies", "sales and servicing strategy"],
+    "sales calls": ["sales calls", "sales call", "outbound sales calls"],
+    "competitive analysis": ["competitive analysis", "competitor analysis"],
+    "territory management": ["territory management", "sales territory management"],
+    "sales pipeline": ["sales pipeline", "sales pipeline management"],
+    "upselling": ["upselling", "up-selling", "upsell", "up-sell"],
+    "lead generation": ["lead generation", "prospecting", "cold calling", "outbound sales"],
+    "account management": ["account management", "client relationship", "client relationships",
                            "customer success"],
     "seo": ["seo", "search engine optimization", "sem"],
     "content marketing": ["content marketing", "content strategy", "copywriting"],
@@ -880,6 +887,7 @@ def find_skills(text: str) -> List[str]:
 #: re-backfilled onto `tech.role_families`, this can go.
 ROLE_FAMILIES: Dict[str, List[str]] = {
     "software_engineering": [
+        ".net developer", "net developer", "middleware engineer",
         "software engineer", "software developer", "backend engineer", "back end engineer",
         "frontend engineer", "front end engineer", "full stack", "fullstack",
         "web developer", "application developer", "programmer", "sde",
@@ -1396,6 +1404,36 @@ _DATABASE_ROLE = re.compile(
 _INTRAWORD_HYPHEN = re.compile(r"(?<=[a-z0-9])-\s?(?=[a-z])")
 
 
+def engineering_specialty(title: str, body: str = "") -> Optional[str]:
+    """Disambiguate a role before a team name or generic role noun wins."""
+    if re.search(r"\bit applications? architect\b", title):
+        return "architecture"
+    if (re.fullmatch(r"(?:(?:senior|sr\.?|junior|jr\.?|lead) )?developer(?: [1-5iv]+)?", title.strip())
+            and re.search(r"\bmicroservices|backend software|software development|software engineer", body)):
+        return "general_software"
+    if "engineer" not in title or _UNAMBIGUOUS_SOFTWARE_HEAD.search(title):
+        return None
+    if re.search(r"\banalog (?:ic )?design engineering\b", title):
+        return "analog_mixed_signal"
+    if re.search(r"\b(power applications engineer|applications engineer\W+power)\b", title):
+        return "hardware_engineering"
+    if re.search(r"\b(cleanliness (?:&|and) contamination control|engineer\W+utility)\b", title):
+        return "physical_engineering"
+    if "customer engineer" in title and "field service engineer" in body and "equipment" in body:
+        return "physical_engineering"
+    if "performance engineer" in title and re.search(r"photovoltaic plants|grid-scale battery storage", body):
+        return "physical_engineering"
+    if re.search(r"\bapplications? engineer\b", title) and "semiconductor" in body and re.search(
+            r"analog circuits?|device electrical fail|lidar|power system design|rf cascade", body):
+        return "hardware_engineering"
+    return None
+
+
+def _specialty_family(specialty: str) -> str:
+    return ("software_engineering" if specialty in {"architecture", "general_software"}
+            else "hardware_engineering")
+
+
 def classify_role(text: Any) -> Optional[str]:
     """Role family for a title (or a short blob). Returns None when nothing
     matches. It NEVER falls back to software_engineering: defaulting an
@@ -1411,6 +1449,9 @@ def classify_role(text: Any) -> Optional[str]:
     blob = _INTRAWORD_HYPHEN.sub(" ", _norm(text))
     if not blob.strip():
         return None
+    specialty = engineering_specialty(blob)
+    if specialty:
+        return _specialty_family(specialty)
     # A machine, not a waiter. "server" is a hospitality title, and every
     # "SQL Server Developer", "Windows Server Administrator" and "Linux Server
     # Engineer" was being filed with the bartenders - hidden from the people
@@ -2354,7 +2395,7 @@ def _split_sections(blob: str) -> Tuple[str, str]:
             # qualifications" contains "qualifications", and reading it as a
             # required head would fold the whole nice-to-have block back into
             # the denominator.
-            if is_head:
+            if is_head and not re.search(r"\b(?:years?|yrs?)\b", head):
                 mode = "preferred"
             preferred.append(stripped)
             continue
@@ -2491,8 +2532,9 @@ _CLAUSE_BREAK = re.compile(r"[,;]\s+|\s+and\s+|\s+but\s+")
 
 
 def _years_are_preferred(sentence: str, position: int) -> bool:
-    if _CLOSING_PREFERENCE.search(_CLAUSE_BREAK.split(sentence)[-1]) \
-            and len(_CLAUSE_BREAK.split(sentence)[-1].split()) <= 3:
+    tail = _CLAUSE_BREAK.split(sentence)[-1]
+    if (_CLOSING_PREFERENCE.search(tail) and len(tail.split()) <= 3
+            and not re.match(r"or\s+\S+\s+(?:preferred|desired)\b", tail)):
         return True
     start = 0
     end = len(sentence)
@@ -2722,13 +2764,40 @@ def _checked_years(jd_text: str, combined: str, required: Optional[int],
     return (value, value) if isinstance(value, int) else (required, strict)
 
 
+_TEAM_INTRO = re.compile(
+    r"(?im)^[ \t]*who you(?:['’]ll| will) work with[ \t]*:?[ \t]*\r?\n"
+    r"[\s\S]*?(?=^[ \t]*(?:what you(?:['’]ll| will) do|what we['’]re looking for|"
+    r"responsibilities|qualifications)[ \t]*:?[ \t]*\r?$)")
+
+# Keep the conjunction and the alternative together in the stored license list.
+_SERIES_PAIR = re.compile(
+    r"\bseries\s+7\s*(?:&|and|,|/)\s*(?:series\s+)?63\s*(?:or|/)\s*(?:series\s+)?66\b")
+_SERIES_OPTIONAL = re.compile(
+    r"\b(?:preferred|optional|not required|obtain|within|sponsor|willing|plus)\b")
+_SERIES_KEY = "series_7_and_63_or_66"
+
+
+def _holds_series_pair(text: str) -> bool:
+    held = set()
+    for line in text.splitlines():
+        if "series" not in line or re.search(
+                r"\b(?:pending|expired|studying|pursuing|preparing|planned|seeking|candidate|"
+                r"obtain|not|inactive|in progress)\b", line):
+            continue
+        for m in re.finditer(r"\bseries\s+(?:7|63|66)\b(?:\s*(?:&|and|,|/)\s*(?:series\s+)?(?:7|63|66)\b)*", line):
+            held.update(re.findall(r"\d+", m[0]))
+    return "7" in held and bool(held & {"63", "66"})
+
+
 @lru_cache(maxsize=512)
 def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
     blob = _norm(jd_text)
     title_blob = _norm(title)
     combined = (title_blob + "\n" + blob).strip()
 
-    required_region, preferred_region = _split_sections(blob)
+    duties = _TEAM_INTRO.sub("", jd_text)
+    skill_blob = _norm(duties) if duties != jd_text else blob
+    required_region, preferred_region = _split_sections(skill_blob)
     pref_skills = find_skills(preferred_region)
     req_skills = [s for s in find_skills(title_blob + "\n" + required_region)
                   if s not in set(pref_skills)]
@@ -2737,10 +2806,15 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         # A posting that only has a "nice to have" block still asks for those.
         req_skills, pref_skills, source = pref_skills, [], "preferred_only"
     if not req_skills:
-        req_skills = find_skills(combined)
+        req_skills = find_skills(title_blob + "\n" + skill_blob)
         source = "whole_text" if req_skills else "none"
 
     licenses: List[Dict[str, Any]] = []
+    if "series" in required_region and any(
+            _SERIES_PAIR.search(line) and not _SERIES_OPTIONAL.search(line)
+            and re.search(r"\b(?:registered|licenses?|licensed|required|must hold)\b", line)
+            for line in required_region.splitlines()):
+        licenses.append({"key": _SERIES_KEY, "label": "Series 7 and either Series 63 or Series 66"})
     for rule in LICENSE_RULES:
         if rule["jd"].search(combined):
             licenses.append({"key": rule["key"], "label": rule["label"]})
@@ -2761,6 +2835,10 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
                                 find_skills=find_skills, raw_text=jd_text)
     if reading.minimum is not None:
         jd["experience"].update(min_years=reading.minimum, max_years=reading.maximum)
+    if duties != jd_text:
+        jd["additional_skills"] = jd_profile.read_additional_skills(
+            skill_blob, find_skills(skill_blob), duties)
+    specialty = engineering_specialty(title_blob, blob)
 
     return {
         "content_hash": content_hash(jd_text, title),
@@ -2776,7 +2854,9 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         # against 50% at 3000, measured on live inventory. Deliberately NOT the
         # whole body - benefits and EEO sections mention other professions
         # ("you will partner with our nursing staff") and would misfile the row.
-        "role_family": classify_role(title_blob) or classify_role(blob[:3000]),
+        "role_family": _specialty_family(specialty) if specialty else (
+            classify_role(title_blob) or classify_role(blob[:3000])),
+        "engineering_specialty": specialty,
         # Title first, then the body, then the years the posting itself asks
         # for. Reading the level off "minimum 2 years of experience" is not an
         # inference - it is the posting's own requirement restated in the
@@ -3080,6 +3160,8 @@ def build_resume_profile(resume: Dict[str, Any],
     return {
         "experience_skills": applied,
         "listed_skills": listed,
+        "skills_only": not any(resume.get(k) for k in (
+            "experience", "projects", "education", "certifications", "summary")),
         "all_text": full_norm,
         "titles": [t for t in titles if t.strip()],
         "families": families,
@@ -3152,7 +3234,7 @@ def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
     stored subdocument wins whenever it is present and current.
     """
     stored = (job or {}).get("tech")
-    if isinstance(stored, dict) and stored.get("role_families"):
+    if not reqs.get("engineering_specialty") and isinstance(stored, dict) and stored.get("role_families"):
         return {"role_families": list(stored.get("role_families") or []),
                 "role_specialties": list(stored.get("role_specialties") or []),
                 "tech_scope": stored.get("tech_scope") or "unknown",
@@ -3264,6 +3346,7 @@ def _profile_from_skills(resume_skills: Sequence[str],
     return {
         "experience_skills": set(),
         "listed_skills": canon,
+        "skills_only": True,
         "all_text": _norm("\n".join(list(resume_skills or []) + title_list)),
         "titles": title_list,
         "families": {f for f in (classify_role(t) for t in title_list) if f},
@@ -3321,6 +3404,8 @@ def effective_role_family(reqs: Dict[str, Any], job_title: Any) -> Optional[str]
     in the explanation must be the one the score was actually computed from.
     """
     job_fam = (reqs or {}).get("role_family")
+    if job_fam in {"software_engineering", "hardware_engineering"} and reqs.get("engineering_specialty"):
+        return job_fam
     title_fam = classify_role(job_title)
     if title_fam:
         job_fam = title_fam
@@ -3393,6 +3478,17 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
             align["detail"] = legacy_detail
             align["source"] = "legacy_families"
             align["cross_domain"] = tier == "unrelated"
+
+    # Skills can support a positive match when there is no title. They
+    # cannot establish employment history or make another job ineligible.
+    if tier == "unknown" and not prof.get("families") and classify_role(job_title) == "sales":
+        skills = (prof.get("listed_skills") or set()) | (prof.get("experience_skills") or set())
+        signals = skills & {"crm", "account management", "lead generation", "sales strategy",
+                            "sales calls", "sales pipeline", "territory management", "upselling"}
+        if len(signals) >= 2 and signals - {"crm", "account management"}:
+            tier, weight = "same_family", 0.65
+            align = dict(align, tier=tier, weight=weight, source="skills", cross_domain=False,
+                         detail=f"Sales skills listed include {_humanize(sorted(signals))}.")
 
     # Role LEVEL, not role family. "Field Service Technician, Electrical
     # Controls" is in an electrical engineer's family and specialty, so both
@@ -4085,6 +4181,8 @@ def _build_explanation(score: int, band: str, reqs: Dict[str, Any],
     """One deterministic sentence group. Sentence case, no dashes, no curly
     quotes, no accented characters (platform copy rule)."""
     parts: List[str] = [band.capitalize() + f" at {score} out of 100."]
+    parts.extend(c["detail"] for c in constraints
+                 if c.get("type") == "license" and c["status"] != "met")
     required = reqs.get("required_skills") or []
     if required:
         parts.append(
@@ -4098,7 +4196,7 @@ def _build_explanation(score: int, band: str, reqs: Dict[str, Any],
     if missing:
         parts.append(f"Not shown on your resume: {_humanize(missing, 4)}.")
     for c in constraints:
-        if c.get("status") == "missing":
+        if c.get("status") == "missing" and c.get("type") != "license":
             parts.append(c.get("detail") or "")
     return " ".join(p for p in parts if p).strip()
 
@@ -4125,7 +4223,23 @@ def _hard_constraints(reqs: Dict[str, Any], prof: Dict[str, Any],
     if named:
         results: List[Optional[bool]] = []
         for entry in named:
-            rule = next((r for r in LICENSE_RULES if r["key"] == entry["key"]), None)
+            # Older stored profiles normalized underscores to hyphens.
+            key = entry["key"].replace("-", "_")
+            if key == _SERIES_KEY:
+                evidence = _holds_series_pair(text)
+                status = "met" if evidence else "unknown" if prof.get("skills_only") else "missing"
+                results.append(None if status == "unknown" else evidence)
+                detail = {"met": "Your resume lists the required registrations.",
+                          "unknown": "Check your registrations against this requirement.",
+                          "missing": "Your resume does not show all required registrations."}[status]
+                constraint = {"type": "license", "key": _SERIES_KEY, "status": status,
+                              "hard_requirement": True, "detail": f"{entry['label']}. {detail}"}
+                if not evidence:
+                    cap = "registration_unverified" if status == "unknown" else "license_missing"
+                    constraint["cap"] = CONSTRAINT_CAPS[cap]
+                out.append(constraint)
+                continue
+            rule = next((r for r in LICENSE_RULES if r["key"] == key), None)
             if rule is None:
                 continue
             if rule["resume"].search(text):
@@ -4351,6 +4465,14 @@ def score(resume: Dict[str, Any], job: Dict[str, Any],
     if reqs is None:
         reqs = extract_requirements(jd_text, job_title)
 
+    # Keep the historical preferred-years fallback in extraction for callers
+    # that use it as a hint. It must never create a minimum or a seniority gap.
+    years = (reqs.get("jd") or {}).get("experience") or {}
+    preferred_only = (years.get("min_years") is None and years.get("preferred_years") is not None
+                      and years["preferred_years"] == reqs.get("required_years"))
+    if preferred_only:
+        reqs = dict(reqs, required_years=None, job_level=title_level(job_title))
+
     required = reqs.get("required_skills") or []
     preferred = reqs.get("preferred_skills") or []
 
@@ -4363,6 +4485,8 @@ def score(resume: Dict[str, Any], job: Dict[str, Any],
     pref_pts = (pref_cov * COMPONENT_MAX["preferred_skills"]) if preferred else 0.0
     exp_pts, exp_detail, severe_gap, exp_known = _score_experience(
         reqs, prof, alignment)
+    if preferred_only and not exp_known:
+        exp_detail = f"The stated experience is preferred ({years['preferred_years']} years)."
     dom_pts, dom_detail, dom_known = _score_domain(reqs, prof)
     loc_pts, loc_detail, location_bad, loc_known = _score_location(
         reqs, prof, job_location)
@@ -4441,9 +4565,11 @@ def score(resume: Dict[str, Any], job: Dict[str, Any],
     if pref_covered:
         strengths.append(f"Also covers preferred items: {_humanize(pref_covered, 3)}.")
 
-    missing_requirements = list(req_missing[:8])
+    missing_requirements = [c["detail"] for c in constraints
+                            if c.get("type") == "license" and c["status"] != "met"]
+    missing_requirements.extend(req_missing[:8])
     for c in constraints:
-        if c.get("status") == "missing" and c.get("type") != "role":
+        if c.get("status") == "missing" and c.get("type") not in ("role", "license"):
             missing_requirements.append(str(c.get("detail") or ""))
 
     explanation = _build_explanation(
