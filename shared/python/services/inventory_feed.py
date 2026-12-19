@@ -313,6 +313,46 @@ def _title_slice(docs: List[Dict[str, Any]], titles: List[str], families: List[s
         return []
 
 
+def _neighbor_titles(families: Iterable[str]) -> str:
+    """Find technical roles whose stored family was inferred from incidental JD terms."""
+    if not set(families).intersection({"software_engineering", "devops", "data_engineering",
+                                       "data_science", "security", "qa"}):
+        return ""
+    return (r"\b(?:(?:cloud|devops|devsecops|platform|site reliability|sre|data|ml|ai|"
+            r"machine learning|automation|infrastructure|software|back[ -]?end|full[ -]?stack)"
+            r"(?:[ /&-]+(?:platform|infrastructure|experience|automation|ai|ml|data|software|"
+            r"reliability|solutions?|applications?|development|systems?)){0,2}"
+            r"[ -]+(?:engineer(?:ing)?|developer|architect)|"
+            r"(?:servicenow|python|java|salesforce|applications?)[ -]+developer)\b")
+
+
+def _senior_limit(view: Dict[str, Any]) -> Optional[int]:
+    levels = set(view.get("levels") or [])
+    years = view.get("years")
+    if ("senior" not in levels and levels.intersection({"entry", "mid"})
+            and isinstance(years, int) and years >= 0):
+        return min(4, years)
+    return None
+
+
+def _apply_experience_view(row: Dict[str, Any], view: Dict[str, Any]) -> None:
+    """Use the explicit JD minimum only for a supported, attainable senior posting."""
+    fixed = row.pop("_fixed_level", False)
+    if row.get("seniority") != "senior" or fixed or not _supported_match(row, require_alignment=True):
+        return
+    limit = _senior_limit(view)
+    req = row.get("_requirements") or {}
+    minimum = ((req.get("jd") or {}).get("experience") or {}).get("min_years")
+    if (limit is None or not isinstance(minimum, (int, float)) or not 0 <= minimum <= limit
+            or (req.get("required_years") is not None and req["required_years"] > limit)):
+        return
+    levels = view["levels"]
+    if "mid" in levels or minimum <= 2:
+        row["posted_seniority"] = "senior"
+        row["seniority"] = "mid" if "mid" in levels else "entry"
+        row["experience_minimum"] = minimum
+
+
 def _personal_candidates(titles: List[str], families: List[str], user_email: str,
                          **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Read the user's level independently of the newest all-level window.
@@ -323,10 +363,12 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     """
     from services import experience_view, job_inventory_service as inv
 
-    view = experience_view.for_user(user_email).get("levels") or []
+    experience = experience_view.for_user(user_email)
+    view = experience.get("levels") or []
     bands = [b for b, level in experience_view._VIEW_OF_BAND.items() if level in view]
     filters = dict(retrieval, max_age_days=WINDOW_DAYS, include_undated=True,
-                   seniorities=bands + [inv.SENIORITY_UNKNOWN] if bands else None)
+                   seniorities=bands + [inv.SENIORITY_UNKNOWN] if bands else None,
+                   senior_years_limit=_senior_limit(experience))
 
     def read(**query: Any) -> List[Dict[str, Any]]:
         try:
@@ -347,6 +389,11 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
         if not own or len(own) - undated >= limit or undated >= max(1, limit // 5):
             # Broad profiles can saturate even the level-specific window.
             targets.extend(read(role_families=families, title_pattern=pattern, limit=TITLE_SLICE))
+    # Keep this budget independent. An adjacent search cannot crowd out a
+    # declared role or turn an escaped search pattern into a truncated regex.
+    neighbors = _neighbor_titles(families)
+    if neighbors:
+        targets.extend(read(exclude_families=families, title_pattern=neighbors, limit=limit))
     return own, targets
 
 
@@ -1258,7 +1305,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         targets = _title_slice(window, titles, families, user_email, **retrieval)
     extras = _family_slices(window, families, **retrieval)
     by_id = {d["job_id"]: d for d in window + own + extras}
-    title_extra = [d for d in targets if d["job_id"] not in by_id]
+    title_extra = list({d["job_id"]: d for d in targets if d["job_id"] not in by_id}.values())
     by_id.update((d["job_id"], d) for d in title_extra)
     docs = list(by_id.values())
 
@@ -1289,6 +1336,8 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         row = _row_from_posting(doc, tz_offset=tz_offset)
         if row is None:
             continue
+        if personalized and doc.get("level_evidence"):
+            row["_fixed_level"] = True
         row.update(ep.public_blocks(doc))
         if id(doc) not in allowed_ids:
             policy_dropped += 1
@@ -1359,6 +1408,11 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         return None
 
     _score_rows(rows, user_email, skills, resume_years, profile=profile)
+    if personalized:
+        from services import experience_view
+        view = experience_view.for_user(user_email)
+        for row in rows:
+            _apply_experience_view(row, view)
     # Keep unclassified titles. A stale family or a conflicting title
     # classification needs positive evidence from the full job and resume.
     if families:

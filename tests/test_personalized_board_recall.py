@@ -237,3 +237,68 @@ def test_declared_target_is_searched_even_if_missing_from_generated_titles(board
         {"profile": {"families": {"software_engineering"},
                      "declared_target_roles": ["Assistant Engineer"]}}]})
     assert _ids() == {"optics"}
+
+
+def test_declared_internships_extend_default_view(mock_db):
+    email = "intern-request@example.test"
+    prefs = mock_db.user_preferences
+    prefs.insert_one({"user_email": email, "experience_level": "Junior",
+                      "target_roles": ["International Sales"]})
+    assert experience_view.for_user(email)["levels"] == ["entry"]
+    prefs.update_one({"user_email": email}, {"$set": {"target_roles": ["Backend Engineer Intern"]}})
+    assert experience_view.for_user(email)["levels"] == ["intern", "entry"]
+
+
+def test_senior_title_needs_explicit_affordable_minimum(board, monkeypatch):
+    monkeypatch.setattr(experience_view, "for_user", lambda e: {"levels": ["mid"], "years": 4})
+    for i in range(4):
+        board("recent" + str(i), "Software Engineer")
+    for key, minimum in [("snap", 2), ("too_far", 5), ("preferred", None), ("fixed", 3)]:
+        board(key, "Senior Software Engineer", level="senior", age=10)
+        inv._db().job_postings.update_one({"tenant": key}, {"$set": {
+            "requirements.required_years": minimum or 2,
+            "requirements.jd.experience.min_years": minimum,
+            "level_evidence": {"requisition": "locked"} if key == "fixed" else None}})
+    data = dict(user_email=EMAIL, board="for_you", titles=["Software Engineer"])
+    rows = {r["job_id"]: r for r in feed.build_feed("workday", data)["jobs"]}
+    assert rows["snap"]["seniority"] == "mid"
+    assert rows["snap"]["posted_seniority"] == "senior"
+    assert rows["snap"]["title"] == "Senior Software Engineer"
+    assert all(rows.get(k, {}).get("seniority", "senior") == "senior"
+               for k in ("preferred", "too_far", "fixed"))
+    assert inv._db().job_postings.find_one({"job_id": "snap"})["seniority"] == "senior"
+
+
+def test_neighboring_technical_titles_require_positive_alignment(board):
+    board("base", "Software Engineer")
+    board("ml", "AI/Machine Learning Experience Engineer", "teaching")
+    board("data", "Data Platform Engineer", "data_engineering")
+    board("svc", "Developer II - ServiceNow Developer", "other")
+    board("ai", "Associate Automation & AI Engineer", "data_science")
+    board("unrelated", "Data Platform Engineer", "data_engineering")
+    board("tax", "Teaching Assistant", "teaching")
+    assert _ids() == {"base", "ml", "data", "svc", "ai"}
+
+
+def test_education_substitute_cannot_lower_professional_minimum():
+    jd = ("Minimum Qualifications\n- 5+ years professional experience working with complex code bases\n"
+          "- Bachelor's degree in Computer Science, or at least three years of proven experience "
+          "in lieu of a degree")
+    assert fit.extract_requirements(jd, "Sr. Software Engineer")["required_years"] == 5
+    assert fit.extract_requirements("Bachelor's degree or three years of experience in lieu of a degree",
+                                    "Software Engineer")["required_years"] is None
+
+
+def test_generic_admin_skills_cannot_outscore_occupation(monkeypatch):
+    profile = fit._profile_from_skills(["Documentation", "Onboarding", "Monitoring"],
+                                        ["Software Engineer"], 4)
+    profile["tech"] = {"role_families": ["software_engineering"], "classification_confidence": 0.5}
+    profile["experience_skills"] = profile["listed_skills"]
+    profile["skills_only"] = False
+    req = fit.extract_requirements("Required: documentation, onboarding, monitoring.",
+                                   "Custody Documentation Administrator")
+    req = dict(req, role_family="accounting", required_skills=["documentation", "onboarding", "monitoring"])
+    got = fit.score_one(title="Custody Documentation Administrator", profile=profile,
+                        job={"requirements": req})
+    assert got["match_score"] < 50
+    assert got["role_alignment"]["cross_domain"]

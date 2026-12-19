@@ -29,7 +29,7 @@ def db(mock_db, monkeypatch):
     from services import muse_webhook
     assert_in_memory(mock_db)
     muse_webhook._events.cache_clear()
-    for name in ("muse_events", "job_postings", "posting_sightings"):
+    for name in ("muse_events", "muse_coverage", "job_postings", "posting_sightings"):
         mock_db[name].delete_many({})
     monkeypatch.setenv("MUSE_WEBHOOK_SECRET", SECRET)
     monkeypatch.delenv("MUSE_WEBHOOK_AUTH", raising=False)
@@ -448,7 +448,39 @@ def test_muse_prioritizes_software_and_reserves_regular_slots(db, monkeypatch):
             "origin": "muse", "title_raw": title, "status": "active", "role_family": "other",
             "body_state": worker.BODY_FULL, "requirements": {
                 "extractor_version": inventory.EXTRACTOR_VERSION - (i != 7)}})
+    db.job_postings.update_one({"source_job_id": "6"}, {"$set": {
+        "seniority": "senior", "requirements.jd.experience.min_years": 3}})
     muse._refresh_stored(db, {}, time.monotonic() + 10)
+    assert seen[0] == "6"
     assert len(set(seen)) == len(seen) == 3
     assert set(seen[:2]) <= {"4", "5", "6"}
     assert seen[2] in {"0", "1", "2", "3"}
+
+
+def test_muse_progress_is_separate_fresh_and_idempotent(app, db, monkeypatch):
+    from services import muse_webhook as muse
+    monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
+    monkeypatch.setenv("MUSE_WEBHOOK_KEY_SHA256", hashlib.sha256(TOKEN.encode()).hexdigest())
+    auth = dict(sign=False, Authorization="Bearer " + TOKEN)
+    now = datetime.now(timezone.utc)
+    counts = dict(registered=1958, completed=400, partial=300, failed=80, restricted=2,
+                  unvisited=1176, measured_at=now.isoformat())
+    ev = dict(event="workday.coverage", event_id="cov_10", idempotency_key="cov:10", coverage=counts)
+    assert muse.coverage_status()["available"] is False
+    assert send(app, ev, sign=False).status_code == 403
+    for invalid in [dict(failed=-1), dict(extra=0), dict(completed=True), dict(partial=301),
+                    dict(measured_at=(now + timedelta(hours=2)).isoformat())]:
+        assert send(app, dict(ev, coverage=dict(counts, **invalid)), **auth).status_code == 400
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "dry_run")
+    assert send(app, ev, **auth).get_json()["stored"] is False
+    assert not db.muse_coverage.find_one()
+    monkeypatch.setenv("MUSE_WEBHOOK_MODE", "on")
+    assert send(app, ev, **auth).get_json()["status"] == "recorded"
+    assert send(app, ev, **auth).get_json()["status"] == "duplicate"
+    assert send(app, dict(ev, coverage=dict(counts, failed=81, completed=399)), **auth).status_code == 409
+    older = dict(counts, completed=399, failed=81, measured_at=(now - timedelta(minutes=15)).isoformat())
+    assert send(app, dict(ev, event_id="cov_9", idempotency_key="cov:9", coverage=older), **auth).status_code == 200
+    assert not db.muse_events.find_one() and not db.job_postings.find_one()
+    result = muse.coverage_status()
+    assert result["visited"] == 782 and result["completed"] == 400 and not result["stale"]
+    assert muse.coverage_status(now=now + timedelta(hours=1))["stale"]

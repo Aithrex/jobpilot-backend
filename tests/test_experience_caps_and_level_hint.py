@@ -94,4 +94,4 @@ class TestLevelHintIsStored:
         assert "mentor" in est["basis"].lower()
 
     def test_the_extractor_version_moved_so_stored_rows_are_re_read(self):
-        assert inv.EXTRACTOR_VERSION == 20
+        assert inv.EXTRACTOR_VERSION == 21

@@ -23,6 +23,8 @@ from utils.security import get_rate_limiter
 logger = logging.getLogger(__name__)
 MAX_BYTES = 256 * 1024
 EVENT = "job.found"
+COVERAGE_EVENT = "workday.coverage"
+BOARD_STATES = ("completed", "partial", "failed", "restricted", "unvisited")
 FIELDS = {"company": 200, "title": 300, "location": 300, "req_id": 80,
           "posted_at": 40, "url": posting.MAX_URL_CHARS, "source": 20, "description": 40000}
 OPTIONAL = {"employment_type": 40, "observed_at": 40, "posted_on": 40}
@@ -77,9 +79,12 @@ def _envelope(raw, headers, now, auth):
         event = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
     except (ValueError, RecursionError):
         raise Refusal(400, "invalid_json") from None
-    if not isinstance(event, dict) or set(event) != {"event", "event_id", "idempotency_key", "sent_at", "job"}:
+    if not isinstance(event, dict):
         raise Refusal(400, "invalid_envelope")
-    if event["event"] != EVENT or headers.get("X-Job-Event") != EVENT:
+    field = "coverage" if event.get("event") == COVERAGE_EVENT else "job"
+    if set(event) != {"event", "event_id", "idempotency_key", "sent_at", field}:
+        raise Refusal(400, "invalid_envelope")
+    if event["event"] not in (EVENT, COVERAGE_EVENT) or headers.get("X-Job-Event") != event["event"]:
         raise Refusal(400, "unsupported_event")
     for name in ("event_id", "idempotency_key"):
         if not isinstance(event[name], str) or not KEY.fullmatch(event[name]):
@@ -193,6 +198,53 @@ def _events(db):
     return events
 
 
+def _record_coverage(event, now, mode):
+    """One immutable observation per pass. Retry timestamps never refresh the measurement."""
+    report = event["coverage"]
+    if not isinstance(report, dict) or set(report) != {"registered", "measured_at", *BOARD_STATES}:
+        raise Refusal(400, "invalid_coverage")
+    if (any(type(report[k]) is not int or not 0 <= report[k] <= 100_000
+            for k in ("registered", *BOARD_STATES))
+            or not report["registered"] or sum(report[k] for k in BOARD_STATES) != report["registered"]):
+        raise Refusal(400, "invalid_counts")
+    measured = _timestamp(report["measured_at"])
+    if measured > now + timedelta(minutes=5) or measured < now - timedelta(days=1):
+        raise Refusal(400, "invalid_measurement")
+    if mode == "dry_run":
+        return {"status": "dry_run", "stored": False}, 200
+    col = DBConnect().get_db().muse_coverage
+    col.create_index("event_id", unique=True)
+    col.create_index("measured_at")
+    col.create_index("expire_at", expireAfterSeconds=0)
+    key = event["idempotency_key"]
+    digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
+    try:
+        col.insert_one({**report, "_id": key, "event_id": event["event_id"], "digest": digest,
+                        "measured_at": measured, "received_at": now, "expire_at": now + timedelta(days=30)})
+    except DuplicateKeyError:
+        if not col.find_one({"_id": key, "event_id": event["event_id"], "digest": digest}, {"_id": 1}):
+            raise Refusal(409, "idempotency_conflict") from None
+        return {"status": "duplicate"}, 200
+    return {"status": "recorded"}, 200
+
+
+def coverage_status(*, now=None):
+    """Expose only sender-reported board counters, separately from employer inventory."""
+    try:
+        report = DBConnect().get_db().muse_coverage.find_one(
+            {}, sort=[("measured_at", -1), ("received_at", -1)], max_time_ms=1500)
+        if report:
+            measured = report["measured_at"].replace(tzinfo=UTC)
+            age = max(0, ((now or datetime.now(UTC)) - measured).total_seconds())
+            return {**{k: report[k] for k in ("registered", *BOARD_STATES)},
+                    "visited": report["registered"] - report["unvisited"],
+                    "available": True, "measured_at": measured.isoformat(),
+                    "age_hours": round(age / 3600, 3), "stale": age > 45 * 60}
+    except Exception as exc:
+        logger.warning("Muse coverage unavailable (%s)", type(exc).__name__)
+    return {"available": False, "stale": True, "measured_at": None, "age_hours": None}
+
+
 def receive(request):
     mode, auth, credential = _mode()
     if mode == "off":
@@ -218,6 +270,8 @@ def receive(request):
     event = _envelope(raw, headers, now, auth)
     if get_rate_limiter().is_rate_limited("muse:authenticated", max_requests=600, window_seconds=60):
         raise Refusal(429, "rate_limited")
+    if event["event"] == COVERAGE_EVENT:
+        return _record_coverage(event, now, mode)
     job = _validate(event["job"], now)
     if mode == "dry_run":
         return {"status": "dry_run", "stored": False}, 200
@@ -318,8 +372,15 @@ def _refresh_stored(db, counts, deadline):
                                  r"front[ -]?end|applications? architect)\b", "$options": "i"}},
         {"role_family": "software_engineering"},
     ]}
-    priority = list(db.job_postings.find({"$and": [stale, software]}, projection,
+    # Recheck short minimums first. Older readers could count a degree
+    # substitution as the whole minimum for a senior posting.
+    short = {"seniority": "senior", "requirements.jd.experience.min_years":
+             {"$gte": 0, "$lte": 4}}
+    priority = list(db.job_postings.find({"$and": [stale, software, short]}, projection,
                                          max_time_ms=3000).limit(cap))
+    if len(priority) < cap:
+        priority.extend(db.job_postings.find({"$and": [stale, software], "$nor": [short]},
+                                             projection, max_time_ms=3000).limit(cap - len(priority)))
     reserved = max(1, cap // 5) if cap > 1 else 0
     split = min(len(priority), cap - reserved)
     docs = priority[:split]
