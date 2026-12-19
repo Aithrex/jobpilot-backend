@@ -2575,7 +2575,8 @@ def _digits_for_number_words(blob: str) -> str:
 # readers see the same text so the statistical check cannot reinstate it.
 _DEGREE_SUBSTITUTE = re.compile(
     rf"\b(?:or\s+)?(?:at least\s+)?(?:\d{{1,2}}|{_NUMBER_WORD})\s*\+?\s*years?\b"
-    r"[^.;\n\d]{0,70}\bin lieu of (?:a |an |the )?(?:[a-z']+\s+){0,3}degree\b", re.I)
+    # Do not cross a clause boundary into "or in lieu of a degree, 4 years".
+    r"(?:(?!\bor\b|[\d,.;\n]).){0,70}\bin lieu of (?:a |an |the )?(?:[a-z']+\s+){0,3}degree\b", re.I)
 
 
 def _required_years(blob: str, *, preferred_fallback: bool = True) -> Optional[int]:
