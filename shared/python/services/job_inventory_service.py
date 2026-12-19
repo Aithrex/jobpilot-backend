@@ -2785,6 +2785,7 @@ def find_active_fresh(
     limit: int = 60,
     include_undated: bool = False,
     title_pattern: Optional[str] = None,
+    exclude_families: Optional[Iterable[str]] = None,
     now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     """THE retrieval path: active + fresh, optionally by role family.
@@ -2883,6 +2884,10 @@ def find_active_fresh(
         query["role_family"] = seen_f[0]
     elif seen_f:
         query["role_family"] = {"$in": seen_f}
+    elif exclude_families and title_pattern:
+        excluded = [v for v in map(_safe_family, exclude_families) if v]
+        if excluded:
+            query["role_family"] = {"$nin": excluded}
     lk = _safe_key(location_key, 160)
     if lk:
         query["locations.key"] = lk

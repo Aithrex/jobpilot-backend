@@ -313,6 +313,52 @@ def _title_slice(docs: List[Dict[str, Any]], titles: List[str], families: List[s
         return []
 
 
+def _personal_candidates(titles: List[str], families: List[str], user_email: str,
+                         **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Read the user's level independently of the newest all-level window.
+
+    A posted_before cursor loses ties (entire days at some employers).
+    Query target titles outside stored families separately so even a small
+    board can recover a stale classification. Both reads keep source filters.
+    """
+    from services import experience_view, job_inventory_service as inv
+
+    view = experience_view.for_user(user_email).get("levels") or []
+    bands = [b for b, level in experience_view._VIEW_OF_BAND.items() if level in view]
+    filters = dict(retrieval, max_age_days=WINDOW_DAYS, include_undated=True,
+                   seniorities=bands + [inv.SENIORITY_UNKNOWN] if bands else None)
+
+    def read(**query: Any) -> List[Dict[str, Any]]:
+        try:
+            return inv.find_active_fresh(**query, **filters)
+        except Exception as exc:
+            logger.warning("inventory_feed: additional candidates unavailable (%s)", type(exc).__name__)
+            return []
+
+    limit = CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE
+    own = read(role_families=families, limit=limit)
+    targets = []
+    pattern = title_pattern(titles)
+    if pattern:
+        targets = read(exclude_families=families, title_pattern=pattern, limit=TITLE_SLICE)
+        undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
+        if not own or len(own) - undated >= limit or undated >= max(1, limit // 5):
+            # Broad profiles can saturate even the level-specific window.
+            targets.extend(read(role_families=families, title_pattern=pattern, limit=TITLE_SLICE))
+    return own, targets
+
+
+def _supported_match(row: Dict[str, Any], *, require_alignment: bool = False) -> bool:
+    """A full-description match. Require positive alignment to override a conflicting family."""
+    fit = row.get("fit") or {}
+    alignment = fit.get("role_alignment") or {}
+    return (row.get("score_basis") != "title_only" and fit.get("eligibility") == "eligible"
+            and (row.get("match_score") or 0) >= 50 and not alignment.get("cross_domain")
+            and alignment.get("tier") != "unrelated"
+            and (not require_alignment or alignment.get("tier") in {
+                "exact_specialty", "same_family", "adjacent_specialty", "adjacent_family"}))
+
+
 #: How many rows at the user's own level may take a place from rows at levels
 #: they have filtered away, when the cap would otherwise cut them.
 OWN_LEVEL_KEEP = int(os.getenv("FEED_INVENTORY_OWN_LEVEL_KEEP", "600") or 600)
@@ -328,11 +374,8 @@ def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str) -> List[
     (2026-10-07), 40 to 900 rows in a user's own view sat past the cap, 19 of
     them roles independently found on employers' own boards.
 
-    The TOTAL does not grow. Responses are already 5.3-5.6 MB at the cap and
-    Lambda rejects 6 MB; a first draft that appended the overflow measured
-    7.1 MB for three users. Instead each rescued row displaces the
-    lowest-ranked row at a level outside the user's view. A row that states no
-    level is in every view and is never displaced.
+    Reserve space for confirmed matches in the user's view first. Keep
+    the overall cap to protect the snapshot and poll response size limits.
     """
     head, overflow = rows[:GLOBAL_KEEP], rows[GLOBAL_KEEP:]
     if not overflow or not user_email or OWN_LEVEL_KEEP <= 0:
@@ -346,6 +389,16 @@ def _cap_keeping_own_level(rows: List[Dict[str, Any]], user_email: str) -> List[
 
         def view_of(row: Dict[str, Any]) -> Optional[str]:
             return band_view.get(str(row.get("seniority") or ""))
+
+        # Reserve space for supported matches before filling any level's
+        # remaining seats. Preserve score order and the total response cap.
+        visible = view | {None}
+        priority = [r for r in rows if view_of(r) in visible and _supported_match(r)]
+        if priority:
+            protected = {id(r) for r in priority[:GLOBAL_KEEP]}
+            rest = [r for r in rows if id(r) not in protected]
+            head = priority[:GLOBAL_KEEP] + rest[:GLOBAL_KEEP - len(protected)]
+            overflow = rest[GLOBAL_KEEP - len(protected):]
 
         # A row that states no level is in EVERY view, so past the cap it is
         # as lost to the user as one at their own level - 14 of the 41 roles
@@ -1168,28 +1221,21 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                        source, type(exc).__name__)
         return None
     window = docs
-    docs = docs + _own_level_slice(
-        window, user_email,
-        source=None if source == SOURCE_CAREER else source,
-        sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
-        role_families=families or None, industries=industries or None,
-        tenants=companies or None,
-        work_mode="remote" if remote_only else None)
-    seen_ids = {d.get("job_id") for d in docs}
-    docs = docs + [d for d in _family_slices(
-        window, list(families or []),
-        source=None if source == SOURCE_CAREER else source,
-        sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
-        industries=industries or None, tenants=companies or None,
-        work_mode="remote" if remote_only else None) if d.get("job_id") not in seen_ids]
-    seen_ids = {d.get("job_id") for d in docs}
-    title_extra = [d for d in _title_slice(
-        window, titles, list(families or []), user_email,
-        source=None if source == SOURCE_CAREER else source,
-        sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
-        industries=industries or None, tenants=companies or None,
-        work_mode="remote" if remote_only else None) if d.get("job_id") not in seen_ids]
-    docs = docs + title_extra
+    retrieval = dict(source=None if source == SOURCE_CAREER else source,
+                     sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
+                     industries=industries or None, tenants=companies or None,
+                     work_mode="remote" if remote_only else None)
+    personalized = bool(all_geos and user_email and profile and families)
+    if personalized:
+        own, targets = _personal_candidates(titles, families, user_email, **retrieval)
+    else:
+        own = _own_level_slice(window, user_email, role_families=families or None, **retrieval)
+        targets = _title_slice(window, titles, families, user_email, **retrieval)
+    extras = _family_slices(window, families, **retrieval)
+    by_id = {d["job_id"]: d for d in window + own + extras}
+    title_extra = [d for d in targets if d["job_id"] not in by_id]
+    by_id.update((d["job_id"], d) for d in title_extra)
+    docs = list(by_id.values())
 
     # Geo is decided by the ONE shared rule (`us_geo`), not a country-code
     # check: most inventory rows carry no parsed country (boards ship a
@@ -1288,35 +1334,28 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         return None
 
     _score_rows(rows, user_email, skills, resume_years, profile=profile)
-    # Live re-classify: stale inventory may still tag Systems Engineer as
-    # software_engineering. Keep rows whose live title family is in the
-    # retrieval set (resume titles + resume profile families) - and rows the
-    # classifier cannot place at all.
-    #
-    # That second clause is the fix for a silent drop. `classify_role` returns
-    # None rather than guessing, and the old expression turned that None into
-    # `""`, which is in no `allowed` set, so every title the taxonomy has no
-    # rule for was deleted here AFTER retrieval had deliberately kept it -
-    # `job_inventory_service.role_family_of` documents in as many words that
-    # "other" means unclassified and "is never used to exclude a posting from
-    # retrieval". Two layers, opposite rules, and the stricter one ran last.
-    #
-    # It lands hardest on exactly the postings an early-career seeker needs:
-    # "Technology Analyst", "Associate Consultant", "Rotational Program
-    # Associate" and most graduate-programme titles name no discipline, so the
-    # classifier declines - correctly - and the feed then threw them away.
-    # An off-family row that survives here is not a precision problem: ordering
-    # is decided by `fit_score`, which scores it below the rows already shown.
+    # Keep unclassified titles. A stale family or a conflicting title
+    # classification needs positive evidence from the full job and resume.
     if families:
         from services import fit_score
         allowed = set(families)
+        outside = {d["job_id"] for d in title_extra if d.get("role_family") not in allowed}
+
         def _in_family(row: Dict[str, Any]) -> bool:
+            if personalized and _supported_match(row, require_alignment=True):
+                return True
             fam = fit_score.classify_role(row.get("title") or "")
-            return fam is None or fam in allowed
+            return row.get("job_id") not in outside and (fam is None or fam in allowed)
 
         rows = [r for r in rows if _in_family(r)]
     if LOCATION_ROLLUP:
-        rows = _collapse_locations(rows)
+        # _dedupe has already collapsed proven duplicates. Preserve separate
+        # matching requisitions even if the employer reused a title.
+        if personalized:
+            distinct = [r for r in rows if _supported_match(r)]
+            rows = distinct + _collapse_locations([r for r in rows if not _supported_match(r)])
+        else:
+            rows = _collapse_locations(rows)
     from services.career_pages_catalog import marketplace_sort_key
     rows.sort(key=lambda j: (
         marketplace_sort_key(j),

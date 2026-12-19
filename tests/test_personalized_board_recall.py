@@ -1,0 +1,161 @@
+"""For You must retain eligible postings through retrieval, scoring and display."""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from services import experience_view, fit_score as fit, inventory_feed as feed
+from services import job_inventory_service as inv, resume_access
+
+EMAIL = "recall@example.test"
+
+
+def test_every_parsed_resume_can_win_and_switching_the_pin_updates_ties(monkeypatch):
+    assets = [{"resume_id": str(i), "structured": {"i": i}} for i in range(10)]
+    monkeypatch.setattr(resume_access, "list_parsed_assets", lambda email: assets)
+    monkeypatch.setattr(resume_access, "get_active_resume_id", lambda email: "2")
+    monkeypatch.setattr(fit, "load_target_roles", lambda email: [])
+    monkeypatch.setattr(fit, "build_resume_profile", lambda cv, targets: fit._profile_from_skills(
+        ["Python", "Django"] if cv["i"] == 9 else ["Excel"], ["Software Engineer"], 3))
+    monkeypatch.setattr(fit, "_PROFILES_CACHE", fit.OrderedDict())
+    profiles = fit.load_profiles_for_user(EMAIL)
+    assert len(profiles) == 10 and profiles[0]["resume_id"] == "2"
+    job = dict(title="Software Engineer", jd_text="Requirements: Python, Django.")
+    assert fit.score_one_best(profiles, **job)["matched_resume"]["resume_id"] == "9"
+    monkeypatch.setattr(resume_access, "get_active_resume_id", lambda email: "8")
+    assert fit.load_profiles_for_user(EMAIL)[0]["resume_id"] == "8"
+
+
+def test_all_resumes_share_one_job_analysis_and_keep_the_individual_verdict(monkeypatch):
+    profiles = [{"resume_id": skill, "profile": fit._profile_from_skills([skill], [], 3)}
+                for skill in ("Excel", "Python")]
+    job = dict(title="Software Engineer", jd_text="Requirements: Python.", location="Austin, TX")
+    expected = max((fit.score_one(profile=p["profile"], **job) for p in profiles),
+                   key=lambda v: v["match_score"])
+    calls = []
+    classify = fit.job_taxonomy
+
+    def record(*args):
+        calls.append(1)
+        return classify(*args)
+
+    monkeypatch.setattr(fit, "job_taxonomy", record)
+    got = fit.score_one_best(profiles, **job)
+    assert {k: got[k] for k in expected} == expected
+    assert len(calls) == 1
+
+
+@pytest.fixture()
+def board(monkeypatch):
+    posts = inv._db().job_postings
+    posts.delete_many({})
+    monkeypatch.setattr(feed, "CANDIDATE_LIMIT", 2)
+    monkeypatch.setattr(feed, "MIN_ROWS", 1)
+    monkeypatch.setattr(experience_view, "for_user", lambda email: {"levels": ["mid"]})
+    monkeypatch.setattr(feed, "_build_profile", lambda *args: {"_profiles": [
+        {"profile": {"families": {"software_engineering"}}}]})
+
+    def score(rows, *args, **kwargs):
+        for row in rows:
+            row["match_score"] = 72
+            tier = "unrelated" if row["tenant"] == "unrelated" else "exact_specialty"
+            row["fit"] = {"eligibility": "eligible", "role_alignment": {"tier": tier}}
+
+    monkeypatch.setattr(feed, "_score_rows", score)
+    now = datetime.now(timezone.utc)
+
+    def add(key, title, family="software_engineering", level="mid", age=1, **extra):
+        posts.insert_one(dict(
+            job_id=key, tenant=key, source="workday", source_job_id="wd:" + key,
+            employer_name=key, title_raw=title, status="active", cost_class="free",
+            canonical_url="https://example.test/" + key, seniority=level, role_family=family,
+            locations=[{"raw": "Austin, TX", "country_code": "US"}],
+            description_chars=500, requirements={"required_skills": ["Python"]},
+            posted_at=now - timedelta(days=age) if age is not None else None,
+            first_seen_at=now, posted_at_confidence="exact" if age is not None else "unknown",
+            **extra))
+
+    yield add
+    posts.delete_many({})
+
+
+def _ids():
+    result = feed.build_feed("workday", dict(user_email=EMAIL, board="for_you",
+                                           titles=["Software Engineer", "React Developer"]))
+    return {j["job_id"] for j in result["jobs"]}
+
+
+def test_mid_level_recall_includes_tied_dates_unknown_levels_and_undated(board):
+    for i in range(4):
+        board("new" + str(i), "Software Engineer", level="senior")
+    board("tied", "Backend API Platform")
+    board("older", "Infrastructure Developer", age=5, level="unknown")
+    board("undated", "Applications Developer", age=None)
+    board("expired", "Backend API Platform", age=40)
+    ids = _ids()
+    assert {"tied", "older", "undated"} <= ids
+    assert "expired" not in ids
+
+
+def test_title_and_resume_can_correct_stale_family_even_on_a_small_board(board):
+    board("base", "Software Engineer")
+    board("target", "React Developer (Digital Marketing)", "other")
+    board("unrelated", "React Developer (Digital Marketing)", "marketing")
+    board("other", "Tax Manager", "accounting")
+    assert _ids() == {"base", "target"}
+
+
+def test_distinct_matching_requisitions_survive_location_rollup(board):
+    board("one", "Software Engineer")
+    board("two", "Software Engineer")
+    inv._db().job_postings.update_many({}, {"$set": {"employer_name": "Example"}})
+    assert _ids() == {"one", "two"}
+
+
+def test_eligible_matches_outrank_hidden_levels_at_output_cap(monkeypatch):
+    monkeypatch.setattr(experience_view, "for_user", lambda email: {"levels": ["mid"]})
+    monkeypatch.setattr(feed, "GLOBAL_KEEP", 2)
+    monkeypatch.setattr(feed, "OWN_LEVEL_KEEP", 1)
+    rows = [{"job_id": "senior", "seniority": "senior", "match_score": 90},
+            {"job_id": "other", "seniority": "senior", "match_score": 89}]
+    for level in ["unknown", "mid"]:
+        rows.append({"job_id": level, "seniority": level, "match_score": 70,
+                     "fit": {"eligibility": "eligible", "role_alignment": {"tier": "same_family"}}})
+    assert {j["job_id"] for j in feed._cap_keeping_own_level(rows, EMAIL)} == {"unknown", "mid"}
+
+
+def test_unknown_taxonomy_does_not_hide_an_in_family_posting(board, monkeypatch):
+    board("one", "Applications Programmer")
+    board("two", "Applications Programmer")
+    inv._db().job_postings.update_many({}, {"$set": {"employer_name": "Example"}})
+    original = feed._score_rows
+
+    def unknown(rows, *args, **kwargs):
+        original(rows, *args, **kwargs)
+        for row in rows:
+            row["fit"]["role_alignment"]["tier"] = "unknown"
+
+    monkeypatch.setattr(feed, "_score_rows", unknown)
+    assert _ids() == {"one", "two"}
+
+
+def test_saturated_own_level_still_fetches_preferred_titles(board, monkeypatch):
+    monkeypatch.setattr(feed, "OWN_LEVEL_SLICE", 1)
+    monkeypatch.setattr(feed, "TITLE_SLICE", 1)
+    for i in range(6):
+        board("backend" + str(i), "Backend Platform Developer")
+    board("title", "Software Engineer", age=5)
+    assert "title" in _ids()
+
+
+def test_missing_family_lookup_keeps_original_board(board, monkeypatch):
+    board("base", "Software Engineer")
+    board("target", "React Developer (Digital Marketing)", "marketing")
+    original = inv.find_active_fresh
+
+    def fail_secondary(**kwargs):
+        if kwargs.get("exclude_families"):
+            raise TimeoutError
+        return original(**kwargs)
+
+    monkeypatch.setattr(inv, "find_active_fresh", fail_secondary)
+    assert _ids() == {"base"}
