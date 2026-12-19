@@ -1221,14 +1221,35 @@ def _about_an_application(msg: Dict[str, Any]) -> str:
     return "maybe" if _LOOSE_HIRING_WORDS.search(text) else ""
 
 
+_AUTH_CODE = re.compile(
+    r"\b(?:one[- ]time (?:password|passcode|pin|code)|(?:verification|security|authentication|"
+    r"sign[- ]in|login|access) (?:code|passcode)|(?:your|enter|use|the) otp|otp (?:for|is|code))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_auth_code(msg: Dict[str, Any]) -> bool:
+    # An ATS can put a role and employer alongside a code. Keep that mail
+    # out of both classification and historical review responses.
+    subject = html.unescape(str(msg.get("subject") or ""))
+    if _AUTH_CODE.search(subject) or re.search(r"^\s*otp\b", subject, re.I):
+        return True
+    for field in ("snippet", "body"):
+        text = html.unescape(str(msg.get(field) or ""))[:BODY_TEXT_LIMIT]
+        if text and _AUTH_CODE.search(text) and re.search(
+                r"\b(?:enter|use|expires?|valid for|your otp|otp is)\b|\b\d{4,8}\b", text, re.I):
+            return True
+    return False
+
+
 def _is_irrelevant_mail(msg: Dict[str, Any]) -> bool:
     """Known authentication notices never describe an application outcome.
 
-    Keep this subject-only and narrow: application portal updates, interview
+    Keep these filters narrow: application portal updates, interview
     logistics and consent documents still need evidence review.
     """
     subject = html.unescape(str(msg.get("subject") or "")).strip()
-    auth_notice = any(re.search(pattern, subject, re.I) for pattern in (
+    auth_notice = _is_auth_code(msg) or any(re.search(pattern, subject, re.I) for pattern in (
         r"^you shared some google account data with\b",
         r"^(?:your\s+.{1,100}\s+)?(?:verification|security|authentication|sign[- ]in|login|one[- ]time) code(?:\b.*)?$",
         r"^please confirm your identity[.!]?$",
@@ -3254,6 +3275,8 @@ def list_activity(user_email: str, limit: int = 20) -> List[Dict[str, Any]]:
                    {"record_id": 1, "application.status": 1, "_id": 0})}
     changes = []
     for d in docs:
+        if _is_auth_code(d):
+            continue
         undone = bool(d.get("undone"))
         changes.append({
             "suggestion_id": d.get("suggestion_id"), "record_id": d.get("record_id"),
@@ -3408,7 +3431,7 @@ def _validated_suggestion(s: Dict[str, Any], index: List[Dict[str, Any]]) -> Opt
     does not invalidate a legacy review item. Nothing here rewrites history.
     """
     if s.get("applied") or s.get("dismissed"):
-        return dict(s)
+        return None if _is_auth_code(s) else dict(s)
     if _is_irrelevant_mail(s):
         return None
     # A row from before scans could tell hiring mail from other mail. If what

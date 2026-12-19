@@ -4527,9 +4527,10 @@ def gmail_list_suggestions():
     except (TypeError, ValueError):
         return jsonify({"error": "offset must be a nonnegative integer"}), 400
     try:
+        page_size = max(1, min(request.args.get("page_size", 100, type=int), 1000))
         items = gmail_service.list_suggestions(user_email, include_resolved=include_resolved, limit=None)
-        return jsonify({"suggestions": items[offset:offset + 100], "total": len(items),
-                        "has_more": offset + 100 < len(items), "offset": offset}), 200
+        return jsonify({"suggestions": items[offset:offset + page_size], "total": len(items),
+                        "has_more": offset + page_size < len(items), "offset": offset}), 200
     except Exception as e:
         logger.exception("gmail suggestions error: %s", e)
         return jsonify({"error": "Failed to load suggestions"}), 500

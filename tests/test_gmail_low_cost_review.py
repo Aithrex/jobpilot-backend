@@ -389,6 +389,11 @@ def test_recovered_role_needs_unique_employer_evidence(db):
     "Your Acme A to Z verification code",
     "Please confirm your identity",
     "Security code for your application to Acme",
+    "Your OTP for job at Acme",
+    "Acme Careers - one-time passcode",
+    "Acme application portal: your verification code",
+    "Your verification code",
+
 ])
 def test_auth_notifications_never_become_application_review(db, monkeypatch, subject):
     db.tailoring_records.insert_one(record())
@@ -473,3 +478,16 @@ def test_account_setup_and_password_notices_are_excluded_from_saved_review(db, m
     monkeypatch.setattr(gs, "fetch_recent_messages", lambda *_: [msg])
     result = gs.sync_user(USER)
     assert result["auto_applied"] == result["suggested"] == result["deferred"] == result["model_calls"] == 0
+
+
+def test_verification_message_body_excluded_from_backlog_and_history(db):
+    db.tailoring_records.insert_one(record())
+    msg = message("Enter the one-time password (OTP) to continue with your application.")
+    assert gs._is_irrelevant_mail(msg)
+    db.gmail_suggestions.insert_one({
+        "suggestion_id": "old-code", "user_email": USER, "record_id": "r1",
+        "subject": msg["subject"], "snippet": msg["snippet"], "applied": True,
+        "auto_applied": True, "applied_at": datetime.now(timezone.utc),
+    })
+    assert gs.list_suggestions(USER, include_resolved=True) == []
+    assert gs.list_activity(USER) == []
