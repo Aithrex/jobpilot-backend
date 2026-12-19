@@ -105,14 +105,21 @@ def _resolve(url):
 
 
 def _public_link(raw):
-    # eBay's registered site name is literally "apply". Exempt only that
-    # site segment when checking the path, then verify the original board.
+    # Workday can use "apply" as the board name and "Account-..." as
+    # a job title. Exempt those positions only. The generic private-link
+    # guard still checks all other segments and query parameters, and
+    # _resolve verifies the original URL against the registered board.
     try:
         parts = urlsplit(raw)
-        match = re.fullmatch(r"(/(?:[a-zA-Z]{2}-[a-zA-Z]{2}/)?)apply(/job/.+)", parts.path)
-        if match and (parts.hostname or "").endswith(".myworkdayjobs.com"):
-            safe = parts._replace(path=match[1] + "External" + match[2])
-            checked = job_share.clean_link(safe.geturl())
+        host = parts.hostname or ""
+        path = parts.path
+        if host.endswith(".myworkdayjobs.com"):
+            path = re.sub(r"^(/(?:[a-zA-Z]{2}-[a-zA-Z]{2}/)?)apply(?=/job/)", r"\1External", path)
+        if host.endswith((".myworkdayjobs.com", ".myworkdaysite.com")) and "/job/" in path:
+            path = re.sub(r"(?i)/account-(?=[a-z0-9][^/]*_[a-z0-9][a-z0-9.-]{0,79}/?$)",
+                          "/JobTitle-", path)
+        if path != parts.path:
+            checked = job_share.clean_link(parts._replace(path=path).geturl())
             return urlsplit(checked)._replace(path=parts.path.rstrip("/")).geturl()
         return job_share.clean_link(raw)
     except (radar.RadarError, ValueError):

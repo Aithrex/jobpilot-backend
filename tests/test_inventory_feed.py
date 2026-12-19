@@ -182,6 +182,31 @@ def test_a_workday_query_never_returns_career_page_rows(db):
     assert feed.build_feed("workday", _payload()) is None
 
 
+@pytest.mark.parametrize("location", ["Nashville, TN, USA", "Pune, India"])
+def test_small_muse_result_is_scored_without_deferring_to_workday(db, location):
+    _seed(1, source="workday", tenant="acmewd", location=location)
+    db.job_postings.update_one({"tenant": "acmewd"}, {"$set": {"origin": "muse"}})
+    result = feed.build_feed("workday", _payload(companies=["acmewd"], board="for_you"))
+    assert result is not None
+    assert len(result["jobs"]) == 1
+    assert result["jobs"][0]["match_score"] > 0
+    assert result["jobs"][0]["location"] == location
+
+
+def test_non_muse_workday_inventory_keeps_the_existing_threshold(db):
+    _seed(1, source="workday", tenant="acmewd")
+    assert feed.build_feed("workday", _payload()) is None
+
+
+def test_small_muse_result_still_respects_geo_salary_and_employer(db):
+    _seed(1, source="workday", tenant="acmewd", location="Pune, India")
+    db.job_postings.update_one({"tenant": "acmewd"}, {"$set": {"origin": "muse"}})
+    for filters in ({"us_only": True}, {"us_only": False, "include_unknown_salary": False},
+                    {"us_only": False, "companies": ["unrelated"]}):
+        result = feed.build_feed("workday", _payload(**filters))
+        assert not (result or {}).get("jobs")
+
+
 def test_oracle_and_icims_postings_surface_on_the_career_pages_tab(db):
     """ORC/iCIMS ingest under their own source keys; seekers still see them."""
     _seed(15, source="career-pages", tenant="acme")

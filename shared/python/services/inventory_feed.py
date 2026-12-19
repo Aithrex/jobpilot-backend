@@ -1089,10 +1089,8 @@ def _window_counts(jobs: List[Dict[str, Any]]) -> Dict[str, int]:
 def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Serve one feed tab from inventory, or None when it cannot.
 
-    Returns None (rather than a thin payload) when the requested slice has too
-    few postings, so the caller falls back to the live crawl. That is the only
-    honest behaviour while shards are still warming: an empty Workday tab would
-    read as "there are no jobs", which is false.
+    Small slices normally defer to the live crawl. Workday listings supplied
+    by Muse are available only from inventory, including on narrow searches.
     """
     from services import job_inventory_service as inv
     from services.workday_jobs_service import (
@@ -1213,6 +1211,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
 
     rows: List[Dict[str, Any]] = []
     policy_dropped = 0
+    has_muse_result = False
     for doc in docs:
         if _contradicts_its_family(doc):
             continue
@@ -1246,6 +1245,8 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
             # independent of any floor.
             if (row.get("salary_max_annual") or row.get("salary_min_annual")) is None:
                 continue
+        if source == SOURCE_WORKDAY and doc.get("origin") == "muse":
+            has_muse_result = True
         rows.append(row)
     rows = _dedupe(rows)
     # Show the EMPLOYER, not the legal entity the board stamped on the
@@ -1281,7 +1282,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # the policy: a warm slice the user's policy narrows is served short and
     # honest (`policy.excluded_counts`), never handed to the live crawl to
     # find more of what the user excluded.
-    if len([r for r in rows if r.get("geo_us", True)]) + policy_dropped < MIN_ROWS:
+    if not has_muse_result and len([r for r in rows if r.get("geo_us", True)]) + policy_dropped < MIN_ROWS:
         logger.info("inventory_feed: %s slice too thin (%d < %d) - deferring to crawl",
                     source, len(rows) + policy_dropped, MIN_ROWS)
         return None
