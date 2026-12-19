@@ -165,6 +165,22 @@ class TestRefresh:
             "requested_at": requested_at})
         return payload
 
+    @pytest.mark.parametrize("old", [None, "fit-v2.13"])
+    def test_stale_scores_refresh_automatically_once(self, monkeypatch, old):
+        now = datetime.now(timezone.utc)
+        monkeypatch.setattr(bs, "_now", lambda: now)
+        monkeypatch.setattr(rs, "run_board_source", lambda *args: _result())
+        payload = self._request(USER, now)
+        _store(payload, built_at=now)
+        _store(self._request(OTHER, now), built_at=now)
+        current_db()[bs.SNAPSHOTS].update_one(
+            {"user_email": USER, "source": "workday"},
+            {"$set": {"score_version": old}} if old else {"$unset": {"score_version": ""}})
+        assert bs.load(payload)["sources"]["workday"] is None
+        assert bs.refresh_due(now=now)["built"] == 1
+        assert bs.load(payload)["fresh"]
+        assert bs.refresh_due(now=now)["due"] == 0
+
     def test_rebuilds_due_boards_only(self, monkeypatch):
         calls = []
 

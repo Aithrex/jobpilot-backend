@@ -37,6 +37,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from services import fit_score
+
 logger = logging.getLogger(__name__)
 
 REQUESTS = "board_requests"
@@ -232,6 +234,7 @@ def save(email: str, key: str, sig: str, result: Dict[str, Any], *,
         {"_id": f"{email}|{key}"},
         {"$set": {
             "user_email": email, "source": key, "sig": sig,
+            "score_version": fit_score.FIT_SCORE_VERSION,
             "result": fit_feed_result(result),
             "built_at": now, "built_by": built_by,
             "build_seconds": round(seconds, 2) if seconds is not None else None,
@@ -261,7 +264,7 @@ def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str
     """The stored board for this exact request, with its age.
 
     `fresh` is True only when ALL tabs are present, built from this request,
-    within `FRESH_SECONDS`, and on the viewer's current calendar day. A tab
+    scored by the current engine, within `FRESH_SECONDS`, and on the viewer's current calendar day. A tab
     built from another request is never returned.
     """
     now = now or _now()
@@ -279,7 +282,9 @@ def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str
     out["seen_through"] = seen_through(email)
     oldest: Optional[datetime] = None
     all_fresh = True
-    for doc in _db()[SNAPSHOTS].find({"user_email": email, "sig": sig}):
+    # Never serve a prior scorer's cards while the scheduled rebuild catches up.
+    for doc in _db()[SNAPSHOTS].find({"user_email": email, "sig": sig,
+                                      "score_version": fit_score.FIT_SCORE_VERSION}):
         key = doc.get("source")
         built = _aware(doc.get("built_at"))
         if key not in SOURCES or built is None:
@@ -307,7 +312,8 @@ def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str
 
 def _is_due(email: str, sig: str, tz: int, now: datetime, db) -> bool:
     built: List[datetime] = []
-    for doc in db[SNAPSHOTS].find({"user_email": email, "sig": sig},
+    for doc in db[SNAPSHOTS].find({"user_email": email, "sig": sig,
+                                   "score_version": fit_score.FIT_SCORE_VERSION},
                                   {"source": 1, "built_at": 1}):
         at = _aware(doc.get("built_at"))
         if doc.get("source") in SOURCES and at is not None:
