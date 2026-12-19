@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.13"
+FIT_SCORE_VERSION = "fit-v2.14"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -139,7 +139,7 @@ FIT_SCORE_VERSION = "fit-v2.13"
 # been a backspace. Stored JD profiles are re-read by EXTRACTOR_VERSION 14.
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
-     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13"})
+     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14"})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -734,6 +734,15 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "documentation": ["documentation", "technical writing", "sop"],
     "bilingual": ["bilingual", "spanish speaking", "fluent in spanish"],
 }
+
+# The old query guard changed periods to underscores in stored skill values.
+# Only reverse known canonical names. Unrelated underscores remain meaningful.
+LEGACY_SKILL_NAMES = {name.replace(".", "_"): name for name in SKILL_LEXICON if "." in name}
+
+
+def canonical_stored_skill(value: str) -> str:
+    return LEGACY_SKILL_NAMES.get(value, value)
+
 
 # Ultra-short skills cannot use plain word boundaries ("go" is in "go to
 # market", "r" is everywhere). They are matched only next to a domain cue.
@@ -2983,6 +2992,13 @@ def _precomputed_requirements(stored: Any) -> Optional[Dict[str, Any]]:
         return None
     if any(k not in stored for k in _REQUIRED_PROFILE_KEYS):
         return None
+    # Repair old inventory in memory while the stored JD refresh catches up.
+    # Requirements may be shared by multiple scorers, so never mutate them.
+    for field in ("required_skills", "preferred_skills"):
+        skills = stored.get(field) or []
+        if any(s in LEGACY_SKILL_NAMES for s in skills):
+            restored = list(dict.fromkeys(canonical_stored_skill(s) for s in skills))
+            stored = {**stored, field: restored}
     return stored
 
 

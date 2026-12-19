@@ -398,3 +398,57 @@ def test_documented_sender_example(app, db, event):
     assert drain()["created"] == 1
     assert db.job_postings.find_one()["description_text"] == sample["job"]["description"]
     assert send(app, sample).get_json()["status"] == "duplicate"
+
+
+def test_muse_dotted_skills_round_trip_and_legacy_scores(app, db, event):
+    from services import fit_score as fit
+    skills = ["node.js", "asp.net", "next.js", "express.js"]
+    event["job"].update(title="Software Engineer", description=(
+        "Minimum qualifications\nRequired experience with Node.js and ASP.NET.\n"
+        "Preferred qualifications\nNext.js and Express.js.\n" + BODY))
+    assert send(app, event).status_code == 202
+    assert drain()["created"] == 1
+    stored = db.job_postings.find_one()["requirements"]
+    assert set(skills) <= set(stored["required_skills"] + stored["preferred_skills"])
+    assert inventory._safe_skills(["Node.js", "node_js", "other_name", {"$gt": 1}]) == [
+        "node.js", "other_name"]
+    assert inventory._safe_str("some.path") == "some_path"
+    legacy = dict(stored, score_version="fit-v2.13", required_skills=["node_js", "asp_net"],
+                  preferred_skills=["next_js", "express_js", "other_name"])
+    clean = dict(legacy, required_skills=skills[:2], preferred_skills=skills[2:] + ["other_name"])
+    resume = {"experience": [{"title": "Software Engineer", "bullets": [
+        "Built web apps with Node.js, ASP.NET, Next.js and Express.js."]}]}
+
+    def check(req):
+        return fit.score(resume, {"title": "Software Engineer", "requirements": req})
+
+    assert check(legacy) == check(clean)
+    assert set(skills) <= set(check(legacy)["matched_skills"])
+    assert legacy["required_skills"] == ["node_js", "asp_net"]
+    # A row already on today's extractor still needs a one-time storage repair.
+    db.job_postings.update_one({}, {"$set": {
+        "requirements.required_skills": ["node_js", "asp_net"],
+        "requirements.preferred_skills": ["next_js", "express_js"]}})
+    counts = drain()
+    assert counts.get("reread_reused", 0) + counts.get("reread_parsed", 0) == 1
+    fixed = db.job_postings.find_one()["requirements"]
+    assert set(skills) <= set(fixed["required_skills"] + fixed["preferred_skills"])
+    assert not any(v for k, v in drain().items() if k.startswith("reread"))
+
+
+def test_muse_prioritizes_software_and_reserves_regular_slots(db, monkeypatch):
+    from services import muse_webhook as muse
+    monkeypatch.setattr(worker, "REREAD_PER_SHARD", 3)
+    seen = []
+    monkeypatch.setattr(worker, "_reread_stored", lambda src, rows, **kw: seen.extend(
+        doc["source_job_id"] for doc, _ in rows))
+    for i, title in enumerate(["Sales Rep"] * 4 + ["Senior .NET Developer", "Software Engineer",
+                                                "Backend Developer", "Software Engineer"]):
+        db.job_postings.insert_one({"source_job_id": str(i), "source": "workday",
+            "origin": "muse", "title_raw": title, "status": "active", "role_family": "other",
+            "body_state": worker.BODY_FULL, "requirements": {
+                "extractor_version": inventory.EXTRACTOR_VERSION - (i != 7)}})
+    muse._refresh_stored(db, {}, time.monotonic() + 10)
+    assert len(set(seen)) == len(seen) == 3
+    assert set(seen[:2]) <= {"4", "5", "6"}
+    assert seen[2] in {"0", "1", "2", "3"}

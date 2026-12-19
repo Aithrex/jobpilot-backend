@@ -299,13 +299,35 @@ def _refresh_stored(db, counts, deadline):
     """
     if time.monotonic() >= deadline or worker.REREAD_PER_SHARD <= 0:
         return
+    from services import fit_score
+    legacy = list(fit_score.LEGACY_SKILL_NAMES)
+    # Target affected current-reader rows too, without expiring every source.
     stale = {"source": worker.SOURCE_WORKDAY, "origin": "muse",
              "status": inventory.STATUS_ACTIVE, "body_state": worker.BODY_FULL,
-             "requirements.extractor_version": {"$lt": inventory.EXTRACTOR_VERSION}}
+             "$or": [{"requirements.extractor_version": {"$lt": inventory.EXTRACTOR_VERSION}},
+                     {"requirements.extractor_version": inventory.EXTRACTOR_VERSION,
+                      "$or": [{"requirements.required_skills": {"$in": legacy}},
+                              {"requirements.preferred_skills": {"$in": legacy}}]}]}
     projection = {"source_job_id": 1, "content_hash": 1, "title_raw": 1,
                   "description_ref": 1, "description_text": 1}
-    docs = db.job_postings.find(stale, projection, max_time_ms=3000).limit(
-        min(60, worker.REREAD_PER_SHARD))
+    cap = min(60, worker.REREAD_PER_SHARD)
+    # Titles catch developers incorrectly classified by older readers. Leave
+    # part of each batch for the ordinary queue and fill unused slots either way.
+    software = {"$or": [
+        {"title_raw": {"$regex": r"\b(software|developer|full[ -]?stack|back[ -]?end|"
+                                 r"front[ -]?end|applications? architect)\b", "$options": "i"}},
+        {"role_family": "software_engineering"},
+    ]}
+    priority = list(db.job_postings.find({"$and": [stale, software]}, projection,
+                                         max_time_ms=3000).limit(cap))
+    reserved = max(1, cap // 5) if cap > 1 else 0
+    split = min(len(priority), cap - reserved)
+    docs = priority[:split]
+    if len(docs) < cap and time.monotonic() < deadline:
+        regular = db.job_postings.find({**stale, "$nor": [software]}, projection,
+                                       max_time_ms=3000).limit(cap - split)
+        docs.extend(regular)
+        docs.extend(priority[split:split + cap - len(docs)])
     worker._reread_stored(worker.SOURCE_WORKDAY, [(d, d["title_raw"]) for d in docs],
                           deadline=deadline, stop=None, counts=counts, now=datetime.now(UTC))
 

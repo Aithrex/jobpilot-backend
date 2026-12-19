@@ -427,9 +427,10 @@ def _safe_dt(value: Any) -> Optional[datetime]:
 
 
 def _safe_skills(values: Any, limit: int = 60) -> List[str]:
+    from services.fit_score import canonical_stored_skill
     out: List[str] = []
     for v in (values or [])[:limit] if isinstance(values, (list, tuple)) else []:
-        s = _safe_str(v, 80).lower().strip()
+        s = canonical_stored_skill(_safe_str(v, 80).lower().strip())
         if s and s not in out:
             out.append(s)
     return out
