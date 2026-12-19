@@ -258,11 +258,11 @@ def title_phrases(titles: Iterable[str], cap: int = 40) -> List[str]:
     return out
 
 
-def title_pattern(titles: Iterable[str]) -> str:
+def title_pattern(titles: Iterable[str], *, cap: int = 40) -> str:
     """One case-insensitive regex matching any of `title_phrases`, words in
     order with punctuation or a seniority word between them ("Data Engineer",
     "Sr. Data Engineer II", "Data - Engineer"), never inside another word."""
-    phrases = title_phrases(titles)
+    phrases = title_phrases(titles, cap=cap)
     if not phrases:
         return ""
     gap = (r"[^a-z0-9+#]+(?:(?:sr|senior|jr|junior|lead|principal|staff|[1-4]|i{1,3}|iv)"
@@ -340,7 +340,7 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     limit = 2 * (CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE)
     own = read(role_families=families, limit=limit)
     targets = []
-    pattern = title_pattern(titles)
+    pattern = title_pattern(titles, cap=52)
     if pattern:
         targets = read(exclude_families=families, title_pattern=pattern, limit=TITLE_SLICE)
         undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
@@ -1212,6 +1212,13 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # the feed's binding constraint, not the ranking), and reusing the same
     # object for scoring means the resume is loaded and analysed once.
     profile = _build_profile(user_email, skills, resume_years)
+    # The saved search can predate a change in preferences, and generated
+    # titles can omit a declared role. Allow all 12 targets alongside the
+    # 40 search phrases, only for the personalized board.
+    if all_geos and user_email and profile:
+        declared = [role for entry in profile.get("_profiles") or []
+                    for role in (entry.get("profile") or {}).get("declared_target_roles") or []]
+        titles = list(dict.fromkeys(declared + titles))
     # UNION of every resume's families, not the active resume's. Same reasoning
     # as the docstring above — retrieval that is too tight reads as an empty
     # market — except the pool was additionally narrowed to whichever file
@@ -1358,7 +1365,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         from services import fit_score
         allowed = set(families)
         outside = {d["job_id"] for d in title_extra if d.get("role_family") not in allowed}
-        pattern = title_pattern(titles) if personalized and outside else ""
+        pattern = title_pattern(titles, cap=52) if personalized and outside else ""
         preferred = re.compile(pattern, re.I) if pattern else None
 
         def _in_family(row: Dict[str, Any]) -> bool:

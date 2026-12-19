@@ -229,3 +229,11 @@ def test_personal_overflow_is_bounded_before_an_async_job_can_be_saved(monkeypat
     assert len(json.dumps(got)) <= 3700
     assert [r["job_id"] for r in got["jobs"]] == ["0", "1", "2"]
     assert got["total"] == 3 and got["window_counts"]["d7"] == 3
+
+
+def test_declared_target_is_searched_even_if_missing_from_generated_titles(board, monkeypatch):
+    board("optics", "Assistant Engineer - Optical Solutions", "marketing")
+    monkeypatch.setattr(feed, "_build_profile", lambda *args: {"_profiles": [
+        {"profile": {"families": {"software_engineering"},
+                     "declared_target_roles": ["Assistant Engineer"]}}]})
+    assert _ids() == {"optics"}
