@@ -356,6 +356,10 @@ def test_muse_stored_license_and_stale_refresh(app, db, event, monkeypatch):
     ("Customer Engineer", "As a Field Service Engineer, maintain semiconductor equipment.",
      "software_engineering", "hardware_engineering"),
     ("Senior .NET Developer", "Develop C# APIs.", "other", "software_engineering"),
+    ("Senior Developer 1", "Design Golang microservices for a real-time analysis pipeline.",
+     "hardware_engineering", "software_engineering"),
+    ("Lead IT Applications Architect", "Design C# and Angular applications at a steel plant.",
+     "hardware_engineering", "software_engineering"),
 ])
 def test_muse_upgrade_updates_retrieval_and_scoring_together(app, db, event, title, body, prior, expected):
     from services import fit_score
@@ -372,7 +376,11 @@ def test_muse_upgrade_updates_retrieval_and_scoring_together(app, db, event, tit
     assert fit_score.effective_role_family(new["requirements"], title) == expected
     if expected == "hardware_engineering":
         assert "technical_leadership" not in new["tech"]["role_families"]
-        assert new["requirements"]["physical_specialty"]
+        assert new["requirements"]["engineering_specialty"]
+    elif title.startswith("Senior Developer"):
+        assert "software_engineering" in new["tech"]["role_families"]
+        assert "software_engineering" in fit_score.job_taxonomy(
+            {}, new["requirements"], title)["role_families"]
 
 
 def test_muse_postings_are_not_sent_to_outbound_probes(app, db, event):

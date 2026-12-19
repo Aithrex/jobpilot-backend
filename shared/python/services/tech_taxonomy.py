@@ -2491,17 +2491,20 @@ def classify(
     result.skills_required = required_skills[:30]
     result.skills_preferred = preferred_skills[:20]
 
-    specialty = req.get("physical_specialty") or _fs.physical_engineering_specialty(
+    specialty = req.get("engineering_specialty") or _fs.engineering_specialty(
         _fs._norm(raw_title), desc_text.lower())
-    if specialty in {"physical_engineering", "analog_mixed_signal", "hardware_engineering"}:
+    if specialty in {"physical_engineering", "analog_mixed_signal", "hardware_engineering",
+                     "general_software", "architecture"}:
         result.classification_confidence = 0.85
-        result.classification_evidence = [_ev("physical_engineering_discipline", "role", specialty)]
+        result.classification_evidence = [_ev("engineering_discipline", "role", specialty)]
         if specialty == "physical_engineering":
             result.tech_scope = SCOPE_NON_TECH
         else:
-            result.tech_scope = FAMILY_SCOPE[F_SEMICONDUCTOR]
-            result.role_family = F_SEMICONDUCTOR
-            result.role_families = [F_SEMICONDUCTOR]
+            family = {"general_software": F_SOFTWARE, "architecture": F_TECH_LEADERSHIP}.get(
+                specialty, F_SEMICONDUCTOR)
+            result.tech_scope = FAMILY_SCOPE[family]
+            result.role_family = family
+            result.role_families = [family]
             result.role_specialties = [specialty]
             result.occupation_codes = list(SPECIALTY_OCCUPATION_CODES.get(specialty, ()))
         return result

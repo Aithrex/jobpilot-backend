@@ -94,6 +94,12 @@ def test_unknown_registration_is_visible_in_skills_only_card():
     assert sparse["score"] == v["score"]
 
 
+def test_bare_developer_needs_evidence_of_software():
+    req = fit.extract_requirements("Manage land acquisition and zoning.", "Senior Developer 1")
+    assert req["role_family"] != "software_engineering"
+    assert fit.classify_role("Real Estate Developer") != "software_engineering"
+
+
 def test_unknown_domain_does_not_turn_into_sales_experience():
     assert _score(["Salesforce", "Outbound"])["role_alignment"]["tier"] == "unknown"
     assert _score(["Salesforce", "Sales calls"])["role_alignment"]["source"] == "skills"
@@ -130,6 +136,7 @@ def test_legacy_stored_licenses_survive_normalized_keys():
     ("Staff Applications Engineer - Power", "Power system design and development"),
     ("Senior Engineer Cleanliness & Contamination Control", "Cleanroom equipment"),
     ("Staff System Applications Engineer", "Design analog circuits and lidar at a semiconductor firm"),
+    ("Staff System Applications Engineer", "Semiconductor applications. Analyze signal chains using RF cascade concepts."),
 ])
 def test_physical_engineers_are_not_matched_as_software(title, description):
     req = fit.extract_requirements(description, title)

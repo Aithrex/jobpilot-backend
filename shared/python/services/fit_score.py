@@ -1404,8 +1404,13 @@ _DATABASE_ROLE = re.compile(
 _INTRAWORD_HYPHEN = re.compile(r"(?<=[a-z0-9])-\s?(?=[a-z])")
 
 
-def physical_engineering_specialty(title: str, body: str = "") -> Optional[str]:
-    """Disambiguate engineering titles using specific equipment or design duties."""
+def engineering_specialty(title: str, body: str = "") -> Optional[str]:
+    """Disambiguate a role before a team name or generic role noun wins."""
+    if re.search(r"\bit applications? architect\b", title):
+        return "architecture"
+    if (re.fullmatch(r"(?:(?:senior|sr\.?|junior|jr\.?|lead) )?developer(?: [1-5iv]+)?", title.strip())
+            and re.search(r"\bmicroservices|backend software|software development|software engineer", body)):
+        return "general_software"
     if "engineer" not in title or _UNAMBIGUOUS_SOFTWARE_HEAD.search(title):
         return None
     if re.search(r"\banalog (?:ic )?design engineering\b", title):
@@ -1419,9 +1424,14 @@ def physical_engineering_specialty(title: str, body: str = "") -> Optional[str]:
     if "performance engineer" in title and re.search(r"photovoltaic plants|grid-scale battery storage", body):
         return "physical_engineering"
     if re.search(r"\bapplications? engineer\b", title) and "semiconductor" in body and re.search(
-            r"analog circuits?|device electrical fail|lidar|power system design", body):
+            r"analog circuits?|device electrical fail|lidar|power system design|rf cascade", body):
         return "hardware_engineering"
     return None
+
+
+def _specialty_family(specialty: str) -> str:
+    return ("software_engineering" if specialty in {"architecture", "general_software"}
+            else "hardware_engineering")
 
 
 def classify_role(text: Any) -> Optional[str]:
@@ -1439,8 +1449,9 @@ def classify_role(text: Any) -> Optional[str]:
     blob = _INTRAWORD_HYPHEN.sub(" ", _norm(text))
     if not blob.strip():
         return None
-    if physical_engineering_specialty(blob):
-        return "hardware_engineering"
+    specialty = engineering_specialty(blob)
+    if specialty:
+        return _specialty_family(specialty)
     # A machine, not a waiter. "server" is a hospitality title, and every
     # "SQL Server Developer", "Windows Server Administrator" and "Linux Server
     # Engineer" was being filed with the bartenders - hidden from the people
@@ -2827,7 +2838,7 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
     if duties != jd_text:
         jd["additional_skills"] = jd_profile.read_additional_skills(
             skill_blob, find_skills(skill_blob), duties)
-    physical = physical_engineering_specialty(title_blob, blob)
+    specialty = engineering_specialty(title_blob, blob)
 
     return {
         "content_hash": content_hash(jd_text, title),
@@ -2843,9 +2854,9 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         # against 50% at 3000, measured on live inventory. Deliberately NOT the
         # whole body - benefits and EEO sections mention other professions
         # ("you will partner with our nursing staff") and would misfile the row.
-        "role_family": "hardware_engineering" if physical else (
+        "role_family": _specialty_family(specialty) if specialty else (
             classify_role(title_blob) or classify_role(blob[:3000])),
-        "physical_specialty": physical,
+        "engineering_specialty": specialty,
         # Title first, then the body, then the years the posting itself asks
         # for. Reading the level off "minimum 2 years of experience" is not an
         # inference - it is the posting's own requirement restated in the
@@ -3223,7 +3234,7 @@ def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
     stored subdocument wins whenever it is present and current.
     """
     stored = (job or {}).get("tech")
-    if not reqs.get("physical_specialty") and isinstance(stored, dict) and stored.get("role_families"):
+    if not reqs.get("engineering_specialty") and isinstance(stored, dict) and stored.get("role_families"):
         return {"role_families": list(stored.get("role_families") or []),
                 "role_specialties": list(stored.get("role_specialties") or []),
                 "tech_scope": stored.get("tech_scope") or "unknown",
@@ -3393,7 +3404,7 @@ def effective_role_family(reqs: Dict[str, Any], job_title: Any) -> Optional[str]
     in the explanation must be the one the score was actually computed from.
     """
     job_fam = (reqs or {}).get("role_family")
-    if job_fam == "hardware_engineering" and reqs.get("physical_specialty"):
+    if job_fam in {"software_engineering", "hardware_engineering"} and reqs.get("engineering_specialty"):
         return job_fam
     title_fam = classify_role(job_title)
     if title_fam:
