@@ -2631,6 +2631,7 @@ def purge_expired(*, limit: int = 5000, now: Optional[datetime] = None
 # moves ~200KB instead of ~800KB, and the JD body only leaves S3 when somebody
 # actually tailors against the posting.
 _CARD_PROJECTION = {
+    "origin": 1,
     "_id": 0, "job_id": 1, "source": 1, "source_job_id": 1, "canonical_url": 1,
     "employer_id": 1, "employer_name": 1, "title_raw": 1, "title_normalized": 1,
     "role_family": 1, "seniority": 1, "locations": 1, "work_mode": 1,

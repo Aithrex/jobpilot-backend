@@ -238,6 +238,26 @@ def test_distinct_requisitions_same_title(app, db, event):
     assert len(db.job_postings.distinct("job_id")) == 2
 
 
+def test_account_title_is_public_and_duplicate_delivery_is_idempotent(app, db, event):
+    url = URL.replace("Austin/Software-Engineer", "Pune-India/Account-Transitions-Analyst")
+    event["job"].update(title="Account Transitions Analyst", location="Pune, India", url=url)
+    assert send(app, event).status_code == 202
+    assert send(app, event).get_json()["status"] == "duplicate"
+    assert drain()["created"] == 1
+    assert db.job_postings.find_one()["canonical_url"] == url
+
+
+@pytest.mark.parametrize("suffix", [
+    "account/Account-Transitions-Analyst_JR1001", "Account-Transitions-Analyst_JR1001/apply",
+    "Account-Transitions-Analyst_JR1001?token=private", "account_JR1001",
+    "Account-Transitions-Analyst%2Flogin_JR1001", "Account-Transitions-Analyst_JR1001?email=private",
+])
+def test_account_title_does_not_allow_private_workday_links(app, db, event, suffix):
+    event["job"]["url"] = URL.rsplit("/", 1)[0] + "/" + suffix
+    assert send(app, event).status_code == 400
+    assert not db.muse_events.find_one()
+
+
 def test_parse_recovery_uses_signed_text(app, db, event, monkeypatch):
     assert send(app, event).status_code == 202
     with monkeypatch.context() as ctx:
