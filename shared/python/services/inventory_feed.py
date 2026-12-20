@@ -1003,18 +1003,21 @@ def _collapse_locations(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     from services import job_inventory_service as inv
 
-    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    order: List[Tuple[str, str]] = []
+    groups: Dict[tuple, List[Dict[str, Any]]] = {}
     for row in rows:
-        key = (inv.employer_id_of(row.get("company")), _title_key(row.get("title")))
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-        groups[key].append(row)
+        # The browser filters *after* rollup. An onsite lead cannot stand in
+        # for a remote opening or a role in another country. When a non-US
+        # board has no country code, avoid guessing from a company name.
+        employer = row.get("canonical_employer_id") or inv.employer_id_of(row.get("company"))
+        country = row.get("country_code") or row.get("country_hint")
+        if not country and row.get("geo_us") is False:
+            country = row.get("location")
+        key = (employer, _title_key(row.get("title")), row.get("geo_us"),
+               str(country or "").casefold(), bool(row.get("is_remote")))
+        groups.setdefault(key, []).append(row)
 
     out: List[Dict[str, Any]] = []
-    for key in order:
-        members = groups[key]
+    for members in groups.values():
         if len(members) == 1:
             out.append(members[0])
             continue

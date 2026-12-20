@@ -323,14 +323,14 @@ def merge_facts(client: List[Dict[str, str]], brief: List[Dict[str, str]]) -> Li
 
 
 def cache_key(email: str, brief_hash: str, question: str, company: str, role: str,
-              facts: List[Dict[str, str]]) -> str:
+              facts: List[Dict[str, str]], *, context=None) -> str:
     """sha256 over who asks, which brief, the normalized question, the job and
     the exact facts in play (a changed profile or job never reuses an answer)."""
     facts_digest = hashlib.sha256(
         json.dumps([[f.get("id"), f.get("text")] for f in facts], sort_keys=True).encode("utf-8")
     ).hexdigest()
     raw = "\x1f".join([email, brief_hash or "", _norm(question), _norm(company),
-                       _norm(role), facts_digest])
+                       _norm(role), facts_digest, json.dumps(context, ensure_ascii=False)])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

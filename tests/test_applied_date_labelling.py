@@ -73,6 +73,26 @@ def _app(db, record_id="rec-1", user=USER):
 # 1. The bug this exists to prevent: an evening application rolling to tomorrow
 # ---------------------------------------------------------------------------
 class TestCivilDayFromTimezone:
+    def test_return_to_applied_preserves_original_day_and_utc_response(self, client, db):
+        _seed(db, application={"status": "interviewing",
+                               "applied_at": datetime(2026, 8, 30, 3),
+                               "applied_date": "2026-08-29", "applied_tz": LA})
+        resp = _patch(client, _token(client), {"status": "applied", "tz": "UTC"})
+        assert resp.status_code == 200
+        app = resp.get_json()["application"]
+        assert app["applied_date"] == "2026-08-29"
+        assert app["applied_at"] == "2026-08-30T03:00:00+00:00"
+        assert app["stage_dates"]["applied"] == app["applied_at"]
+
+    def test_stage_clears_confirmation_flags_and_rejects_invalid_status_type(self, client, db):
+        _seed(db, application={"status": "draft", "confirmation_pending": True,
+                               "batch_confirmation_pending": True})
+        token = _token(client)
+        resp = _patch(client, token, {"status": "interviewing"})
+        app = resp.get_json()["application"]
+        assert app["confirmation_pending"] is app["batch_confirmation_pending"] is False
+        assert _patch(client, token, {"status": []}).status_code == 400
+
     def test_evening_local_application_keeps_its_own_day(self, client, db):
         """8pm Aug 29 in Los Angeles is Aug 30 03:00 UTC — the day must read 29."""
         _seed(db)

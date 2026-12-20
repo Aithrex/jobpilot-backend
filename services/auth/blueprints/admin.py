@@ -10,6 +10,7 @@ for fresh databases). Reads existing collections — no schema changes.
 """
 import logging
 import functools
+import re
 from datetime import datetime, timezone, timedelta
 
 from flask import Blueprint, request, jsonify
@@ -269,6 +270,15 @@ def guest_retention_cleanup():
 
 
 # ---------------------------------------------------------------------------
+# A failed tracker read is unavailable, never an empty pipeline.
+def _pipelines(emails=None):
+    try:
+        return ops.tracker_pipelines(emails)
+    except Exception:
+        logger.exception("Unable to read admin application counts")
+        return {}
+
+
 # Stats
 # ---------------------------------------------------------------------------
 @admin_bp.route("/stats", methods=["GET"])
@@ -297,9 +307,10 @@ def stats():
     total_parsed = _safe(lambda: db.resume_assets.count_documents(
         {"owner_type": "user", "parse_status": "parsed"})) or total_base
 
-    total_tailoring = _safe(lambda: db.tailoring_records.count_documents({"deleted": {"$ne": True}}))
-    tailoring_7d = _safe(lambda: db.tailoring_records.count_documents({"created_at": {"$gte": d7}}))
-    tailoring_30d = _safe(lambda: db.tailoring_records.count_documents({"created_at": {"$gte": d30}}))
+    sessions = {"deleted": {"$ne": True}, "source": {"$ne": "pipeline_stub"}}
+    total_tailoring = _safe(lambda: db.tailoring_records.count_documents(sessions))
+    tailoring_7d = _safe(lambda: db.tailoring_records.count_documents({**sessions, "created_at": {"$gte": d7}}))
+    tailoring_30d = _safe(lambda: db.tailoring_records.count_documents({**sessions, "created_at": {"$gte": d30}}))
 
     def _versions():
         cur = db.tailoring_records.aggregate([
@@ -310,15 +321,7 @@ def stats():
             return int(row.get("total", 0))
         return 0
 
-    def _apps_by_status():
-        cur = db.tailoring_records.aggregate([
-            {"$match": {"application.status": {"$exists": True, "$ne": None}}},
-            {"$group": {"_id": "$application.status", "n": {"$sum": 1}}},
-        ])
-        return {row["_id"]: row["n"] for row in cur if row.get("_id")}
-
-    apps_by_status = _safe(_apps_by_status, {})
-    total_apps = sum(apps_by_status.values()) if apps_by_status else 0
+    pipeline = _pipelines().get(None)
     total_prep = _safe(lambda: db.tailoring_records.count_documents({"interview_prep": {"$exists": True, "$ne": None}}))
 
     return jsonify({
@@ -334,8 +337,9 @@ def stats():
         "total_versions": _safe(_versions),
         "cached_pdf_files": 0,
         "cached_docx_files": 0,
-        "total_applications": total_apps,
-        "applications_by_status": apps_by_status,
+        "pipeline": pipeline,
+        "total_applications": pipeline["total"] if pipeline else None,
+        "applications_by_status": pipeline["by_status"] if pipeline else None,
         "total_interview_prep_packs": total_prep,
     }), 200
 
@@ -347,13 +351,25 @@ def stats():
 @admin_required
 def users():
     db = _db()
-    docs = list(db.users.find({}).sort("created_at", -1).limit(1000))
+    query = {"email": {"$type": "string", "$ne": ""}}
+    text = request.args.get("q", "").strip()[:200]
+    if text:
+        query["$or"] = [{key: {"$regex": re.escape(text), "$options": "i"}}
+                        for key in ("name", "email", "role")]
+    fields = {k: 1 for k in ("email", "name", "role", "sector", "created_at", "last_login",
+                             "last_login_ip", "login_attempts", "daily_tailor_limit", "plan")}
+    docs = list(db.users.find(query, fields).sort([("created_at", -1), ("_id", -1)]).limit(1001))
+    has_more = len(docs) > 1000
+    docs = docs[:1000]
     emails = [d["email"] for d in docs if d.get("email")]
     today = usage_service.get_today_usage_for_users(emails) if emails else {}
 
     out = []
+    pipelines = _pipelines(emails)
+    counts = ops.user_resume_counts(emails)
     for d in docs:
         email = d.get("email")
+        metrics = counts.get(email, {})
         custom = d.get("daily_tailor_limit")
         out.append({
             "id": str(d.get("_id")),
@@ -365,18 +381,17 @@ def users():
             "last_login": _iso(d.get("last_login")),
             "last_login_ip": d.get("last_login_ip"),
             "login_attempts": int(d.get("login_attempts", 0)),
-            "base_resumes": db.resume_assets.count_documents({"user_email": email, "owner_type": "user"}),
-            "generated_resumes": db.tailoring_records.count_documents(
-                {"user_email": email, "versions.files.pdf.s3_key": {"$exists": True}}),
-            "tailoring_sessions": db.tailoring_records.count_documents({"user_email": email, "deleted": {"$ne": True}}),
-            "has_parsed_resume": db.resume_assets.count_documents(
-                {"user_email": email, "parse_status": "parsed"}) > 0,
+            "pipeline": pipelines.get(email),
+            "base_resumes": metrics.get("base", 0),
+            "generated_resumes": metrics.get("generated", 0),
+            "tailoring_sessions": metrics.get("sessions", 0),
+            "has_parsed_resume": bool(metrics.get("parsed")),
             "daily_tailor_limit_custom": custom if isinstance(custom, int) else None,
-            "daily_tailor_limit_effective": usage_service.get_user_limit(email),
+            "daily_tailor_limit_effective": usage_service.limit_for_user_doc(d),
             "tailored_today": today.get(email, 0),
             "plan": d.get("plan") or "free",
         })
-    return jsonify({"users": out, "default_daily_limit": usage_service.DEFAULT_DAILY_LIMIT}), 200
+    return jsonify({"users": out, "has_more": has_more, "default_daily_limit": usage_service.DEFAULT_DAILY_LIMIT}), 200
 
 
 @admin_bp.route("/user/<path:email>/quota", methods=["PATCH"])
@@ -411,7 +426,11 @@ def user_detail(email):
     u = db.users.find_one({"email": email})
     if not u:
         return jsonify({"error": "user not found"}), 404
+    metrics = ops.user_resume_counts([email]).get(email, {})
     user = {
+        "base_resumes": metrics.get("base", 0),
+        "generated_resumes": metrics.get("generated", 0),
+        "tailoring_sessions": metrics.get("sessions", 0),
         "id": str(u.get("_id")),
         "email": u.get("email"),
         "name": u.get("name"),
@@ -438,9 +457,17 @@ def user_detail(email):
     for r in base:
         r.pop("structured", None)
         r.pop("quota_subject_id", None)  # server-only, never exposed
-    records = list(db.tailoring_records.find({"user_email": email, "deleted": {"$ne": True}}).sort("created_at", -1).limit(100))
+    # This is an audited preview, not a resume export. Never send all versions,
+    # recruiter contacts, tracker notes or job descriptions for 100 records.
+    records = list(db.tailoring_records.find(
+        {"user_email": email, "deleted": {"$ne": True}},
+        {"record_id": 1, "created_at": 1, "base_resume_filename": 1, "source": 1,
+         "jd_analysis.company": 1, "jd_analysis.job_title": 1, "application.status": 1,
+         "ats_scores.overall": 1},
+    ).sort("created_at", -1).limit(100))
     return jsonify({
         "user": user,
+        "pipeline": _pipelines([email]).get(email),
         "parsed_resume": parsed,
         "base_resumes": [_clean(r) for r in base],
         "generated_resumes": [],  # legacy user_resumes generated rows retired (v3)
@@ -638,6 +665,26 @@ def gmail_access_overview():
         return jsonify({"error": "Could not load Gmail access requests."}), 500
 
 
+@admin_bp.route("/gmail-access/preview", methods=["POST"])
+@admin_required
+def gmail_access_preview():
+    """Compare a private Google Cloud snapshot without recording or notifying anyone."""
+    from services import gmail_service, gmail_tester_service
+    if gmail_service.consent_mode() != "testing":
+        return jsonify({"error": "The consent screen is not in testing."}), 409
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Expected a tester list and quota used."}), 400
+    try:
+        result = gmail_tester_service.preview(payload.get("existing"), payload.get("used"))
+    except ValueError:
+        return jsonify({"error": "Check the tester list and quota used in Google Cloud."}), 400
+    except Exception as exc:
+        logger.error("gmail tester preview failed (%s)", type(exc).__name__)
+        return jsonify({"error": "Could not compare testers."}), 500
+    return jsonify(result), 200, {"Cache-Control": "private, no-store"}
+
+
 def _gmail_access_change(action):
     from services import gmail_access_service
     data = request.get_json(silent=True)
@@ -656,7 +703,7 @@ def _gmail_access_change(action):
                 google_email=google_email, user_email=user_email)}
         return jsonify({**result, **gmail_access_service.overview()}), 200
     except gmail_access_service.GmailAccessError as e:
-        return jsonify({"error": str(e), "code": e.code}), 400
+        return jsonify({"error": str(e), "code": e.code}), 409 if e.code == "gmail_testers_disabled" else 400
     except Exception as e:
         logger.exception("gmail access %s error: %s", action, e)
         return jsonify({"error": "That change could not be saved."}), 500

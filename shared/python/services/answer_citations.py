@@ -55,7 +55,7 @@ class FactsError(ValueError):
     """The client's `facts` are malformed. The route answers 400 `invalid_facts`."""
 
 
-def parse_facts(raw: Any, sanitize) -> Optional[List[Dict[str, str]]]:
+def parse_facts(raw: Any, sanitize, *, allow_job_only: bool = False) -> Optional[List[Dict[str, str]]]:
     """Validate the request's `facts`. None when absent (the old request shape).
 
     `sanitize(text, max_length)` is `InputSanitizer.sanitize_string`, passed in
@@ -90,7 +90,7 @@ def parse_facts(raw: Any, sanitize) -> Optional[List[Dict[str, str]]]:
             "kind": sanitize(kind, max_length=MAX_FACT_KIND) if isinstance(kind, str) else "",
             "text": clean.strip(),
         })
-    if not any(not f["id"].startswith(JOB_FACT_PREFIX) for f in out):
+    if not allow_job_only and not any(not f["id"].startswith(JOB_FACT_PREFIX) for f in out):
         raise FactsError("facts must include at least one fact about the candidate")
     return out
 

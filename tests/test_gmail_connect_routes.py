@@ -19,6 +19,7 @@ ENV = {
     "GOOGLE_OAUTH_REDIRECT_URI": "https://app.test/oauth/gmail/callback",
     "GMAIL_TOKEN_ENCRYPTION_KEY": "test-key",
     "GMAIL_OAUTH_ENABLED": "true",
+    "GOOGLE_OAUTH_CONSENT_MODE": "production",
     # These tests are about the Google round trip. Who is let in while Google
     # limits the app to listed accounts is tests/test_gmail_access.py.
     "GMAIL_ACCESS_GATE": "open",
@@ -117,7 +118,7 @@ def test_callback_stores_an_encrypted_token_and_reports_the_mailbox(app, monkeyp
     assert gs._fernet().decrypt(conn["refresh_token_enc"].encode()).decode() == "refresh"
     status = app.test_client().get("/api/resume/gmail/status", headers=auth(app)).get_json()
     assert status["state"] == "never_synced" and status["connected"] is True
-    assert status["access"]["mode"] == "testing" and status["access"]["expires_at"]
+    assert status["access"]["mode"] == "production" and status["access"]["expires_at"] is None
 
 
 @pytest.mark.parametrize("body", [{}, {"code": "c"}, {"state": "s"}, {"code": 5, "state": ["s"]}, ["c", "s"]])

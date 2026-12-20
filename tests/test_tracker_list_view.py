@@ -85,6 +85,15 @@ def _list(client, token, query=""):
 
 
 class TestSlimRows:
+    def test_deleted_rows_do_not_appear_in_pages_or_totals(self, client, db):
+        _seed(db, "first")
+        _seed(db, "removed")
+        db.tailoring_records.update_one({"record_id": "removed"}, {"$set": {"deleted": True}})
+        page = _list(client, _token(client), "?view=list&page_size=1").get_json()
+        assert page["total"] == 1
+        assert [row["record_id"] for row in page["records"]] == ["first"]
+        assert page["next_offset"] is None
+
     def test_slim_rows_page_without_losing_equal_timestamp_records(self, client, db):
         for i in range(5):
             _seed(db, f"rec-{i}")

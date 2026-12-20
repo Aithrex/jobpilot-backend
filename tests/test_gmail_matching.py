@@ -134,6 +134,78 @@ def test_rejection_after_an_offer_requires_review():
     assert gs._is_funnel_backwards("offer", "rejected")
 
 
+@pytest.mark.parametrize("body, expected", [
+    ("We confirm receipt of your application.", "applied"),
+    ("You have been shortlisted for a technical interview.", "interviewing"),
+    ("You've been invited to interview with our team.", "interviewing"),
+    ("We have attached your formal offer letter for review.", "offer"),
+    ("We've decided not to advance your candidacy.", "rejected"),
+    ("Your application is no longer under consideration.", "rejected"),
+])
+def test_explicit_ats_outcomes_reach_the_correct_stage(db, monkeypatch, body, expected):
+    rec = record()
+    rec["application"]["status"] = "saved" if expected == "applied" else "applied"
+    db.tailoring_records.insert_one(rec)
+    msg = message(body=f"Platform Engineer at Acme. {body}")
+    monkeypatch.setattr(gs, "fetch_recent_messages", lambda *_: [msg])
+    assert gs.sync_user(USER)["auto_applied"] == 1
+    app = db.tailoring_records.find_one()["application"]
+    assert app["status"] == expected
+    assert app["stage_dates"][expected] == datetime.fromtimestamp(2, timezone.utc).replace(tzinfo=None)
+
+
+@pytest.mark.parametrize("body, wrong", [
+    ("The base salary would be $100,000. Are you interested?", "offer"),
+    ("Please confirm your preferred start date would be June 1.", "offer"),
+    ("Your offer letter is ready if selected for this position.", "offer"),
+    ("We are unable to proceed until you complete your profile.", "rejected"),
+    ("After careful review, we will not need another interview.", "rejected"),
+    ("Your interview is on hold until further notice.", "interviewing"),
+    ("Are you available for any of our other roles?", "interviewing"),
+    ("If we received your application you will get a confirmation.", "applied"),
+])
+def test_non_decisions_never_move_the_card(body, wrong):
+    verdict = gs.reconcile_classification(gs.extract_deterministic_signals([message(body=body)]), None)
+    assert not verdict or verdict["status"] != wrong or verdict["confidence"] < gs.AUTO_APPLY_CONFIDENCE
+
+
+def test_quoted_decline_does_not_override_the_new_invitation():
+    msg = message(body="Your interview is confirmed for Monday.\nOn Fri, Jane wrote:\n"
+                       "> We have decided to move forward with other candidates.")
+    result = gs.reconcile_classification(gs.extract_deterministic_signals([msg]), None)
+    assert result["status"] == "interviewing" and result["confidence"] >= gs.AUTO_APPLY_CONFIDENCE
+
+
+@pytest.mark.parametrize("old,new", [
+    ("Your application has been withdrawn.", "We are pleased to offer you employment."),
+    ("Your application was rejected.", "We received your application."),
+    ("We are pleased to offer you employment.", "Your interview is confirmed."),
+])
+def test_inconsistent_chronology_goes_to_review(old, new):
+    msgs = [message(body=old, mid="old", date=1000), message(body=new, mid="new", date=2000)]
+    result = gs.reconcile_classification(gs.extract_deterministic_signals(msgs), None)
+    assert result["confidence"] < gs.AUTO_APPLY_CONFIDENCE and result["evidence_message_id"] == "new"
+
+
+def test_conflicting_thread_uses_latest_actual_decision_not_the_first_pair():
+    msgs = [message(body="We are pleased to offer you employment.", mid="offer", date=1000),
+            message(body="Your interview is confirmed.", mid="invite", date=2000),
+            message(body="Your application was rejected.", mid="decline", date=3000)]
+    result = gs.reconcile_classification(gs.extract_deterministic_signals(msgs), None)
+    assert result["confidence"] < gs.AUTO_APPLY_CONFIDENCE
+    assert result["status"] == "rejected" and result["evidence_message_id"] == "decline"
+
+
+def test_withdrawn_application_is_not_silently_reclassified_as_a_rejection(db, monkeypatch):
+    rec = record()
+    rec["application"]["status"] = "withdrawn"
+    db.tailoring_records.insert_one(rec)
+    msg = message(body="Platform Engineer at Acme. Your application was rejected.")
+    monkeypatch.setattr(gs, "fetch_recent_messages", lambda *_: [msg])
+    assert gs.sync_user(USER)["suggested"] == 1
+    assert db.tailoring_records.find_one()["application"]["status"] == "withdrawn"
+
+
 def test_applying_received_receipt_preserves_known_application_date(db):
     original = datetime(2026, 9, 1, tzinfo=timezone.utc)
     rec = record()

@@ -245,6 +245,13 @@ def generate_answer():
         return jsonify({"error": "Rate limit exceeded. Try again in a few minutes."}), 429
 
     data = request.get_json(force=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "invalid_request"}), 400
+    samples = data.get("writing_samples", [])
+    if (not isinstance(samples, list) or len(samples) > 3
+            or any(not isinstance(x, str) or len(x) > 1000 for x in samples)):
+        return jsonify({"error": "invalid_writing_samples"}), 400
+    samples = [InputSanitizer.sanitize_string(x, max_length=1000) for x in samples if x.strip()]
     question = data.get("question", "")
     if not question or not isinstance(question, str):
         return jsonify({"error": "question is required"}), 400
@@ -265,8 +272,17 @@ def generate_answer():
     # verifies, and a variant citing anything else is dropped server-side.
     # Validated BEFORE any charge: a malformed request spends nothing.
     from services.answer_citations import FactsError, parse_facts
+    brief_only = data.get("brief_only") is True
     try:
-        facts = parse_facts(data.get("facts"), InputSanitizer.sanitize_string)
+        raw_facts = data.get("facts")
+        if brief_only:
+            # A new install can start with only the job and its authenticated
+            # server profile. Never accept client evidence under server ids.
+            raw_facts = [{"id": f"jd.{key}", "kind": "job", "text": value}
+                         for key, value in (("company", company), ("role", role)) if value]
+        facts = parse_facts(raw_facts, InputSanitizer.sanitize_string, allow_job_only=brief_only)
+        if not brief_only and (samples or data.get("async") is True) and not facts:
+            raise FactsError("Extension drafts require candidate facts")
     except FactsError as e:
         return jsonify({"error": "invalid_facts", "message": str(e)}), 400
     try:
@@ -283,17 +299,21 @@ def generate_answer():
         from services import candidate_brief
         brief = None
         cache_key = ""
-        if facts:
+        if facts or brief_only:
             try:
                 brief = candidate_brief.get_brief(user_email)
             except Exception as e:  # a brief failure never blocks an answer
                 logger.info("apply/answer: brief soft-fail: %s", type(e).__name__)
                 brief = None
+            if brief_only and not (brief or {}).get("facts"):
+                return jsonify({"error": "no_resume",
+                                "message": "Add experience or skills in Options or import your resume."}), 400
             if brief:
                 facts = candidate_brief.merge_facts(facts, brief.get("facts") or [])
             cache_key = candidate_brief.cache_key(
-                user_email, (brief or {}).get("hash", ""), question, company, role, facts)
-            hit = candidate_brief.cache_get(cache_key)
+                user_email, (brief or {}).get("hash", ""), question, company, role, facts,
+                context=[job_description, tone, n_variants, samples])
+            hit = None if data.get("regenerate") is True else candidate_brief.cache_get(cache_key)
             if hit:
                 return jsonify({
                     "variants": hit, "usage": None, "grounding": "client_facts",
@@ -315,7 +335,7 @@ def generate_answer():
             return _quota_exceeded_response(usage)
 
         from services.resume_service import get_resume_service
-        from services.answer_generator import AnswerGenerator
+        from services.answer_generator import generate_application_answer
 
         svc = get_resume_service()
         # Cited mode grounds in the client's facts (the user's own profile), so
@@ -328,48 +348,29 @@ def generate_answer():
                            "answers can be grounded in your real experience.",
             }), 400
 
-        variants = AnswerGenerator().generate(
-            question=question,
-            base_resume_doc=base_resume,
-            job_description=job_description,
-            company=company,
-            role=role,
-            tone=tone,
-            n_variants=n_variants,
-            facts=facts,
-        )
-        if not variants:
+        payload = dict(user_email=user_email, usage=usage, cache_key=cache_key,
+                       brief_hash=(brief or {}).get("hash", ""), question=question,
+                       base_resume_doc=base_resume, job_description=job_description,
+                       company=company, role=role, tone=tone, n_variants=n_variants,
+                       facts=facts, writing_samples=samples)
+        if data.get("async") is True:
+            # Only the worker needs the source material. Do not persist it on the job.
+            from services.resume_service import ResumeService
+            job_id = svc.create_job("apply_answer", {}, user_email=user_email)
+            try:
+                ResumeService.invoke_async(job_id, "apply_answer", payload)
+            except Exception:
+                svc.fail_job(job_id, "Could not start the draft.")
+                raise
+            return jsonify({"job_id": job_id}), 202
+
+        # Compatibility for installed clients that expect variants directly.
+        body = generate_application_answer(**payload)
+        if body is None:
             if facts:
-                # Every draft failed the citation check (or the model failed):
-                # the extension routes the question to its Needs-you queue.
                 return jsonify({"error": "no_grounded_answer",
                                 "message": "No answer could be grounded in your facts."}), 502
             return jsonify({"error": "Failed to generate an answer. Please try again."}), 502
-        # Old clients get the same shape plus an empty citation list.
-        for v in variants:
-            v.setdefault("used_fact_ids", [])
-
-        # Log to per-company answer history for later reuse — soft-fail so a
-        # history write never breaks the user-facing generation.
-        try:
-            db = DBConnect().get_db()
-            db.application_answers.insert_one({
-                "user_email": user_email,
-                "company": company,
-                "role": role,
-                "question": question,
-                "variants": variants,
-                "created_at": datetime.utcnow(),
-            })
-        except Exception as e:
-            logger.info("apply/answer: history write soft-fail: %s", e)
-
-        body = {"variants": variants, "usage": usage,
-                "grounding": "client_facts" if facts else "resume", "cached": False}
-        if facts:
-            candidate_brief.cache_put(cache_key, user_email, variants)
-            body["brief_hash"] = (brief or {}).get("hash", "")
-            body["cited_facts"] = candidate_brief.cited_server_facts(variants, facts)
         return jsonify(body), 200
     except Exception as e:
         logger.exception("apply/answer error: %s", e)

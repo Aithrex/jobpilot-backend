@@ -1656,6 +1656,16 @@ def _run_job(job_id: str, job_type: str, payload: dict, deadline=None):
     """Execute the appropriate pipeline step and store the result in MongoDB."""
     svc = get_resume_service()
     try:
+        if job_type == "apply_answer":
+            from services.answer_generator import generate_application_answer
+            answer = generate_application_answer(**payload)
+            if answer is None:
+                svc.fail_job(job_id, "No answer could be grounded in your facts.",
+                             error_code="no_grounded_answer")
+            else:
+                svc.complete_job(job_id, answer)
+            return
+
         if job_type == "share_job":
             from services import job_share
             svc.complete_job(job_id, job_share.process(payload["user_email"], payload["url"]))

@@ -143,6 +143,21 @@ def test_an_empty_inventory_defers(db):
     assert feed.build_feed("career-pages", _payload()) is None
 
 
+def test_board_rollup_preserves_distinct_country_remote_and_employer_choices():
+    def card(key, country, remote=False, employer="emp_123456789abc"):
+        return {"job_id": key, "title": "Systems Engineer", "company": "Acme",
+                "canonical_employer_id": employer, "country_code": country,
+                "geo_us": country == "US", "location": key,
+                "is_remote": remote, "match_score": 80}
+
+    jobs = [card("Austin", "US"), card("Seattle", "US"), card("London", "GB"),
+            card("Pune", "IN"), card("Remote", "US", True),
+            card("Other", "US", employer="emp_bbbbbb123456")]
+    result = feed._collapse_locations(jobs)
+    assert {r["job_id"] for r in result} == {"Austin", "London", "Pune", "Remote", "Other"}
+    assert result[0]["other_locations"] == ["Seattle"]
+
+
 def test_scan_mode_is_the_rollback(monkeypatch):
     monkeypatch.setenv("FEED_MATCH_MODE", "scan")
     assert feed.enabled() is False

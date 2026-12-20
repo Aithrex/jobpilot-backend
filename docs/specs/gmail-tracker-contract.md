@@ -261,8 +261,8 @@ way it did:
 `last_sync_summary` also carries `tracked_applications` and, for a first scan,
 `window_days` (60).
 
-`access.mode` comes from `GOOGLE_OAUTH_CONSENT_MODE` (`testing` unless set to
-`production`). In testing mode Google ends every connection 7 days after
+`access.mode` comes from `GOOGLE_OAUTH_CONSENT_MODE` (`production` unless explicitly set to
+`testing`). In testing mode Google ends every connection 7 days after
 consent, so `access.expires_at` is `linked_at + 7 days`. It is null in
 production mode.
 
@@ -361,7 +361,11 @@ before it shows anything.
 - **`SCAN_VERSION`.** A connection whose last finished scan used older rules
   re-reads its whole window once (`scan_version` on the connection,
   `scan_cursor_version` while a scan is in flight). Replays are safe for the
-  reasons already above.
+  reasons already above. Version 4 rechecks the previous 60 days on the
+  first completed scan after rollout. It excludes deleted rows, keeps the
+  original application day, and sends conflicting outcomes to review.
+  A confirmed Gmail update clears pending application prompts. Undoing
+  an automatic move from a pending draft or saved job restores the prompt.
 - **About an application, or not.** Naming a tracked company is no longer
   enough. An email goes further only if it uses hiring vocabulary
   (`_about_an_application`), or comes from a recruiter address saved on an
@@ -420,6 +424,14 @@ test-user list pass it (at most 100), and nobody but the owner can add one. A
 person who is not listed is stopped on Google's page with no way back
 (`services/gmail_access_service.py`, collection `gmail_access`).
 
+**2026-12-19, published Gmail client.** Production always allows users to
+start consent when configured and enabled. The admin overview returns only
+connection statistics and empty legacy lists. Request, approve, remove and
+tester preview return 409. In explicit Testing, the admin-only
+`POST /api/admin/gmail-access/preview` compares `{existing, used}` with verified
+registrations without recording or sending anything. See the
+[deployment notes](../ops/gmail-google-cloud.md).
+
 **2026-11-16, connect first (`try`, the default in Testing).** Most people who
 press Connect are already on the list, so everyone is offered Connect. Each
 press is remembered (`attempted_at`, kept 72 hours). A person who comes back
@@ -431,7 +443,7 @@ and emails `GMAIL_ACCESS_NOTIFY_EMAIL` (default harshith@aithrex.tech).
 
 | Field | Meaning |
 |---|---|
-| `gate` | `try` (connect first, ask if Google stops you; default in Testing), `invite` (ask first) or `open` (production). `GMAIL_ACCESS_GATE` overrides. |
+| `gate` | `try` (connect first, ask if Google stops you; default in Testing), `invite` (ask first) or `open` (production). `GMAIL_ACCESS_GATE` applies only in explicit Testing. |
 | `state` | `none`, `requested` or `approved`. Always `approved` when the gate is open, and for anyone who already holds a connection. |
 | `google_email` | The Google account asked for. It is sent to Google as `login_hint`. |
 | `requested_at`, `decided_at` | ISO, when known. |

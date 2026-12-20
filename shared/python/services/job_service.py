@@ -86,7 +86,7 @@ def _find_tracker_records(
     seen: set = set()
 
     by_id = col.find_one(
-        {"user_email": user_email, "source_job_id": job_id},
+        {"user_email": user_email, "source_job_id": job_id, "deleted": {"$ne": True}},
         sort=[("created_at", -1)],
     )
     if by_id and by_id.get("record_id"):
@@ -94,7 +94,8 @@ def _find_tracker_records(
         seen.add(by_id["record_id"])
 
     if company and title:
-        for rec in col.find({"user_email": user_email}).sort("created_at", -1).limit(120):
+        active = {"user_email": user_email, "deleted": {"$ne": True}}
+        for rec in col.find(active).sort("created_at", -1).limit(120):
             rid = rec.get("record_id")
             if not rid or rid in seen:
                 continue
@@ -103,12 +104,14 @@ def _find_tracker_records(
                 _norm_job_label(jd.get("company")) == company
                 and _norm_job_label(jd.get("job_title") or jd.get("title")) == title
             )
-            same_url = bool(
-                apply_link
-                and str((rec.get("application") or {}).get("job_url") or "").strip()
-                == apply_link
-            )
-            if same_role or same_url:
+            linked_id = rec.get("source_job_id")
+            if linked_id and linked_id != job_id:
+                continue
+            prior_link = str((rec.get("application") or {}).get("job_url") or "").strip()
+            # A title can repeat across many open requisitions. Use the
+            # legacy name fallback only when no posting link contradicts it.
+            same_url = bool(apply_link and prior_link == apply_link)
+            if linked_id == job_id or same_url or (same_role and not (apply_link and prior_link)):
                 matched.append(rec)
                 seen.add(rid)
     return matched

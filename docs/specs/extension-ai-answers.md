@@ -7,6 +7,21 @@ BR-4. Code: `services/jobs/blueprints/apply.py::generate_answer`,
 `shared/python/services/answer_citations.py`. Tests:
 `tests/test_extension_ai_answers.py`.
 
+## ApplyPilot 1.1
+
+The extension sends `async: true` with client facts or `brief_only: true` for a
+new installation. In brief-only mode the server rebuilds the job facts and
+uses the signed-in account's candidate brief. A missing brief returns 400
+before charging. `writing_samples` accepts up to three strings of 1,000
+characters. The worker sends relevant, redacted examples for style only.
+The provider is the same one configured for tailoring via `get_provider()`.
+
+A fresh draft returns HTTP 202 with `job_id`. Poll the owner-scoped
+`GET /api/resume/job/<job_id>` for the result shown below. Source paragraphs
+are not stored on the job or answer history. Cache hits return 200 directly.
+Changing the samples, JD, tone, requested count or profile changes the cache
+key. `regenerate: true` skips the cache. Older clients retain their response shape.
+
 ## Why
 
 The extension never fills a drafted answer it cannot verify. Every number,

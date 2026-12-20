@@ -97,6 +97,8 @@ def test_review_paging_counts_all_validated_items(client, monkeypatch):
     monkeypatch.setattr(gs, "list_suggestions", rows)
     first = client[0].get("/api/resume/gmail/suggestions", headers=client[1]).get_json()
     second = client[0].get("/api/resume/gmail/suggestions?offset=100", headers=client[1]).get_json()
+    larger = client[0].get("/api/resume/gmail/suggestions?page_size=1000", headers=client[1]).get_json()
+    assert len(larger["suggestions"]) == 121 and not larger["has_more"]
     assert len(first["suggestions"]) == 100
     assert first["total"] == second["total"] == 121
     assert first["has_more"] and not second["has_more"]

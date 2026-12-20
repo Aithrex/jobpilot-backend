@@ -24,7 +24,7 @@ Three gates:
           holds a connection (they were on Google's list before this existed).
   open    once the consent screen is in `production`: everyone, no list.
 
-GMAIL_ACCESS_GATE=try|invite|open overrides the default. Owner notices go to
+GMAIL_ACCESS_GATE=try|invite|open applies only in explicit Testing mode. Owner notices go to
 GMAIL_ACCESS_NOTIFY_EMAIL (default harshith@aithrex.tech; `off` silences them).
 Nothing here talks to Google: there is no API for the test-user list.
 
@@ -58,6 +58,8 @@ class GmailAccessError(ValueError):
     MESSAGES = {
         "gmail_address_invalid": "Enter the full Google address you will connect, like name@gmail.com.",
         "gmail_access_not_found": "No request was found for that address.",
+        "gmail_access_changed": "The request changed. Refresh and check the address in Google Cloud.",
+        "gmail_testers_disabled": "Gmail is in production. Connect directly from the tracker.",
     }
 
     def __init__(self, code: str):
@@ -106,11 +108,17 @@ def normalize_address(value: Any) -> Optional[str]:
 def gate() -> str:
     """`try` (connect first, ask if Google stops you), `invite` (ask first) or
     `open` (no list at all)."""
-    raw = (_get_config_value("GMAIL_ACCESS_GATE", "") or "").strip().lower()
-    if raw in GATES:
-        return raw
     from services import gmail_service
-    return "open" if gmail_service.consent_mode() == "production" else "try"
+    if gmail_service.consent_mode() != "testing":
+        return "open"
+    raw = (_get_config_value("GMAIL_ACCESS_GATE", "") or "").strip().lower()
+    return raw if raw in GATES else "try"
+
+
+def require_testing():
+    from services import gmail_service
+    if gmail_service.consent_mode() != "testing":
+        raise GmailAccessError("gmail_testers_disabled")
 
 
 def seat_limit() -> int:
@@ -201,6 +209,7 @@ def login_hint(user_email: str) -> Optional[str]:
 
 def request_access(user_email: str, google_email: Any) -> Dict[str, Any]:
     """Record that this person wants Gmail for `google_email`. Idempotent."""
+    require_testing()
     address = normalize_address(google_email if google_email else user_email)
     if not address:
         raise GmailAccessError("gmail_address_invalid")
@@ -294,6 +303,16 @@ def _admin_row(row: Dict[str, Any]) -> Dict[str, Any]:
 def overview() -> Dict[str, Any]:
     """Everything the owner needs to keep the two lists the same."""
     from services import gmail_service
+    if gmail_service.consent_mode() != "testing":
+        # Keep empty arrays for older clients. Never return legacy queue entries,
+        # configuration details or mailbox addresses from this view.
+        health = gmail_service.health_report()
+        return {
+            "gate": "open", "consent_mode": "production", "limit": 0, "used": 0,
+            "pending": [], "approved": [], "connected_without_a_record": [],
+            "connect_is_offered": health["connect_is_offered"],
+            "auto_sync": health["auto_sync"], "connections": health["connections"],
+        }
     rows = list(_rows().find({}).sort([("requested_at", 1), ("_id", 1)]))
     connected = {str(c.get("gmail_address") or "").lower(): c.get("user_email")
                  for c in DBConnect().get_db().gmail_connections.find({}, {"gmail_address": 1, "user_email": 1})
@@ -318,14 +337,17 @@ def approve(by: str, google_email: Any = None, user_email: Any = None) -> Dict[s
     `google_email`, records an address ahead of any request, so whoever signs
     in with it (or asks for it) is let through.
     """
+    require_testing()
     _ensure_indexes()
     now = _now()
     row = None
     if isinstance(user_email, str) and user_email.strip():
         row = _rows().find_one({"user_email": user_email.strip()})
-        if not row:
+        if not row or row.get("state") not in ("requested", "approved") or not row.get("google_email"):
             raise GmailAccessError("gmail_access_not_found")
         address = row.get("google_email")
+        if google_email is not None and normalize_address(google_email) != address:
+            raise GmailAccessError("gmail_access_changed")
     else:
         address = normalize_address(google_email)
         if not address:
@@ -334,7 +356,13 @@ def approve(by: str, google_email: Any = None, user_email: Any = None) -> Dict[s
     change = {"state": "approved", "decided_at": now, "decided_by": by}
     if row:
         was_requested = row.get("state") == "requested"
-        _rows().update_one({"_id": row["_id"]}, {"$set": change})
+        # Prevent a newer request or a second admin click from approving a
+        # different mailbox or notifying the same person twice.
+        updated = _rows().update_one(
+            {"_id": row["_id"], "state": row.get("state"), "google_email": address,
+             "user_email": row.get("user_email")}, {"$set": change})
+        if not updated.matched_count:
+            raise GmailAccessError("gmail_access_changed")
         notified = bool(was_requested and row.get("user_email")
                         and _notify_ready(row["user_email"], address))
     else:
@@ -348,6 +376,7 @@ def approve(by: str, google_email: Any = None, user_email: Any = None) -> Dict[s
 def remove(google_email: Any = None, user_email: Any = None) -> bool:
     """Forget a request or an approval. The person is back to `none`. This does
     not remove anyone from Google's list, and does not disconnect a mailbox."""
+    require_testing()
     if isinstance(user_email, str) and user_email.strip():
         return bool(_rows().delete_one({"user_email": user_email.strip()}).deleted_count)
     address = normalize_address(google_email)
