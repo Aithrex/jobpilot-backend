@@ -280,6 +280,15 @@ def test_neighboring_technical_titles_require_positive_alignment(board):
     assert _ids() == {"base", "ml", "data", "svc", "ai"}
 
 
+def test_integration_and_cloud_titles_recover_from_old_categories(board):
+    board("base", "Software Engineer")
+    board("architecture", "Data and Integration Architect", "hardware_engineering")
+    board("network", "Cloud Network Engineer, Mid", "it_support")
+    board("unrelated", "Data and Integration Architect", "hardware_engineering")
+    board("physical", "Hardware Integration Architect", "hardware_engineering")
+    assert _ids() == {"base", "architecture", "network"}
+
+
 def test_education_substitute_cannot_lower_professional_minimum():
     jd = ("Minimum Qualifications\n- 5+ years professional experience working with complex code bases\n"
           "- Bachelor's degree in Computer Science, or at least three years of proven experience "

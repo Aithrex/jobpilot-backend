@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.15"
+FIT_SCORE_VERSION = "fit-v2.16"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -139,7 +139,8 @@ FIT_SCORE_VERSION = "fit-v2.15"
 # been a backspace. Stored JD profiles are re-read by EXTRACTOR_VERSION 14.
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
-     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14", FIT_SCORE_VERSION})
+     "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
+     "fit-v2.15", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -156,6 +157,7 @@ COMPONENT_MAX: Dict[str, int] = {
 # the engine is confident enough to say "this is very unlikely to clear
 # screening" and not confident enough to claim certainty about a person.
 CONSTRAINT_CAPS: Dict[str, int] = {
+    "occupation_evidence": 49,
     "unrelated_role": 30,
     "license_missing": 40,
     "registration_unverified": 64,  # Below "good match" until confirmed.
@@ -946,7 +948,7 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
         # Bare "systems engineer" is infra/IT systems, not software product eng.
         # "software systems engineer" stays in software_engineering.
         "systems engineer",
-        "devsecops", "cloud architect", "infrastructure architect",
+        "devsecops", "cloud architect", "infrastructure architect", "cloud network engineer",
         "reliability engineer", "tech ops", "cloud operations",
         # The DISCIPLINE form of SRE. Bare "reliability engineering" is a
         # plant discipline and stays in hardware_engineering below, so Levi's
@@ -1004,7 +1006,7 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
     ],
     "allied_health": [
         "medical assistant", "radiologic technologist", "pharmacist",
-        "pharmacy technician", "physical therapist", "occupational therapist",
+        "pharmacy technician", "harmacy technician", "physical therapist", "occupational therapist",
         "respiratory therapist", "phlebotomist", "medical technologist",
         "surgical technologist", "dental hygienist", "paramedic", "emt",
         "patient care", "caregiver", "care coordinator", "home health aide",
@@ -1158,13 +1160,16 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
         "chef", "line cook", "sous chef", "server", "bartender", "housekeeper",
         "hotel manager", "front desk agent", "banquet",
         "restaurant manager", "food service", "barista", "dishwasher",
-        "kitchen manager", "catering",
+        "kitchen manager", "catering", "grill cook", "grille cook", "prep cook",
     ],
     "retail": [
         "retail associate", "cashier", "store manager", "merchandiser",
         "sales floor", "shift lead",
         "keyholder", "key holder", "retail sales", "store associate",
         "sales floor associate", "visual merchandiser", "stocker",
+        "grocery clerk", "dairy clerk", "bakery clerk", "frozen clerk", "produce clerk",
+        "meat clerk", "deli clerk", "delicatessen clerk", "courtesy clerk", "floral clerk",
+        "floral designer", "stock assistant manager", "pay station clerk", "fresh clerk",
     ],
     "social_work": [
         "social worker", "case manager", "counselor", "therapist", "clinician",
@@ -1413,10 +1418,19 @@ _DATABASE_ROLE = re.compile(
 _INTRAWORD_HYPHEN = re.compile(r"(?<=[a-z0-9])-\s?(?=[a-z])")
 
 
+INTEGRATION_ARCHITECT = re.compile(
+    r"\b(?:data(?:\s*(?:and|&|/)\s*|\s+)|api\s+|enterprise\s+|applications?\s+)"
+    r"integration architect\b")
+
+
 def engineering_specialty(title: str, body: str = "") -> Optional[str]:
     """Disambiguate a role before a team name or generic role noun wins."""
     if re.search(r"\bit applications? architect\b", title):
         return "architecture"
+    if "integration architect" in title and not _names_a_physical_domain(title):
+        if INTEGRATION_ARCHITECT.search(title) or re.search(
+                r"\b(?:middleware|microservices|mulesoft|ipaas|api gateway|restful apis?)\b", body):
+            return "architecture"
     if (re.fullmatch(r"(?:(?:senior|sr\.?|junior|jr\.?|lead) )?developer(?: [1-5iv]+)?", title.strip())
             and re.search(r"\bmicroservices|backend software|software development|software engineer", body)):
         return "general_software"
@@ -2806,6 +2820,12 @@ def _holds_series_pair(text: str) -> bool:
     return "7" in held and bool(held & {"63", "66"})
 
 
+# Remove recruiting contacts only from the fallback occupation signal.
+_HR_CONTACT = re.compile(
+    r"\b(?:contact|notify|call|email|reach out to)\s+(?:the\s+|our\s+|your\s+)?"
+    r"(?:human resources|hr|talent acquisition|recruiter)\b")
+
+
 @lru_cache(maxsize=512)
 def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
     blob = _norm(jd_text)
@@ -2874,7 +2894,7 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         # whole body - benefits and EEO sections mention other professions
         # ("you will partner with our nursing staff") and would misfile the row.
         "role_family": _specialty_family(specialty) if specialty else (
-            classify_role(title_blob) or classify_role(blob[:3000])),
+            classify_role(title_blob) or classify_role(_HR_CONTACT.sub(" ", skill_blob[:3000]))),
         "engineering_specialty": specialty,
         # Title first, then the body, then the years the posting itself asks
         # for. Reading the level off "minimum 2 years of experience" is not an
@@ -3260,7 +3280,8 @@ def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
     stored subdocument wins whenever it is present and current.
     """
     stored = (job or {}).get("tech")
-    if not reqs.get("engineering_specialty") and isinstance(stored, dict) and stored.get("role_families"):
+    if (not reqs.get("engineering_specialty") and isinstance(stored, dict)
+            and stored.get("role_families") and not INTEGRATION_ARCHITECT.search(_norm(job_title))):
         return {"role_families": list(stored.get("role_families") or []),
                 "role_specialties": list(stored.get("role_specialties") or []),
                 "tech_scope": stored.get("tech_scope") or "unknown",
@@ -4511,6 +4532,10 @@ def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
     reqs = _precomputed_requirements(job.get("requirements"))
     if reqs is None:
         reqs = extract_requirements(jd_text, job_title)
+    elif "integration architect" in job_title.lower():
+        # Correct cached profiles without mutating the input shared across resumes.
+        if engineering_specialty(_norm(job_title), _norm(jd_text)) == "architecture":
+            reqs = dict(reqs, engineering_specialty="architecture", role_family="software_engineering")
 
     # Keep the historical preferred-years fallback in extraction for callers
     # that use it as a hint. It must never create a minimum or a seniority gap.
@@ -4548,6 +4573,25 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
     unrelated = unrelated and (req_cov < 0.35 or alignment.get("cross_domain"))
     constraints, license_ok = _hard_constraints(
         reqs, prof, severe_gap, location_bad, unrelated)
+    # A high experience or education score can dominate when the occupation
+    # is unknown. Require several actual asks and evidence of both fields.
+    if (alignment.get("tier") == "unknown" and len(required) >= _MIN_COVERAGE_DENOM
+            and reqs.get("requirements_source") not in ("none", "preferred_only")):
+        family = effective_role_family(reqs, job_title)
+        backgrounds = set(prof.get("families") or ())
+        # Payroll is specific evidence for payroll work, but it is a shared
+        # administrative duty on store management and sales descriptions.
+        shared = {"payroll"} if family in {"retail", "sales"} else set()
+        specific = set(_hard_skills(req_covered)) - shared
+        if (family and family != "other" and backgrounds and family not in backgrounds
+                and not RELATED_FAMILIES.get(family, set()).intersection(backgrounds)
+                and not specific and (_hard_skills(req_missing) or shared.intersection(req_covered))):
+            constraints.append({
+                "type": "occupation_evidence", "status": "missing", "hard_requirement": False,
+                "cap": CONSTRAINT_CAPS["occupation_evidence"],
+                "detail": "The job and resume point to different fields. There is too little "
+                          "evidence of role-specific skills to rate this a possible match.",
+            })
     edu_pts, edu_detail, edu_known = _score_education(reqs, prof, license_ok)
 
     components = {

@@ -351,6 +351,11 @@ def test_muse_stored_license_and_stale_refresh(app, db, event, monkeypatch):
 
 
 @pytest.mark.parametrize("title,body,prior,expected", [
+    ("Data and Integration Architect", "Build APIs and middleware.", "hardware_engineering",
+     "software_engineering"),
+    ("Bakery Clerk", "Contact human resources for help.", "hr", "retail"),
+    ("Market Grille Cook", "Contact human resources for help.", "hr", "hospitality"),
+    ("Cloud Network Engineer", "Manage cloud networks.", "it_support", "devops"),
     ("Principal Engineer, Analog Design Engineering", "Analog circuits.", "software_engineering",
      "hardware_engineering"),
     ("Customer Engineer", "As a Field Service Engineer, maintain semiconductor equipment.",
@@ -455,6 +460,23 @@ def test_muse_prioritizes_software_and_reserves_regular_slots(db, monkeypatch):
     assert len(set(seen)) == len(seen) == 3
     assert set(seen[:2]) <= {"4", "5", "6"}
     assert seen[2] in {"0", "1", "2", "3"}
+
+
+def test_prioritize_refresh_of_stale_technical_and_store_roles(db, monkeypatch):
+    from services import muse_webhook as muse
+    monkeypatch.setattr(worker, "REREAD_PER_SHARD", 4)
+    seen = []
+    monkeypatch.setattr(worker, "_reread_stored", lambda src, rows, **kw: seen.extend(
+        doc["source_job_id"] for doc, _ in rows))
+    for i, title in enumerate(["Sales Rep"] * 5 + ["Data and Integration Architect",
+                                                  "Cloud Network Engineer", "Bakery Clerk"]):
+        db.job_postings.insert_one({"source_job_id": str(i), "source": "workday",
+            "origin": "muse", "title_raw": title, "status": "active", "role_family": "other",
+            "body_state": worker.BODY_FULL, "requirements": {
+                "extractor_version": inventory.EXTRACTOR_VERSION - 1}})
+    muse._refresh_stored(db, {}, time.monotonic() + 10)
+    assert set(seen[:3]) == {"5", "6", "7"}
+    assert len(seen) == 4
 
 
 def test_muse_progress_is_separate_fresh_and_idempotent(app, db, monkeypatch):
