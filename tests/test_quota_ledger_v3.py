@@ -97,6 +97,17 @@ def _counter_count(db, email=EMAIL):
 # Ledger unit semantics (spec 1.6)
 # ===========================================================================
 
+@pytest.mark.parametrize("limit", [0, 3, None])
+def test_quota_lookup_matches_admin_for_override_and_plan(db, limit):
+    from services import entitlements_service
+    user = {"email": EMAIL, "plan": "premium"}
+    if limit is not None:
+        user["daily_tailor_limit"] = limit
+    db.users.insert_one(user)
+    expected = limit if limit is not None else entitlements_service.quota("premium", "tailor")
+    assert usage_service.get_user_limit(EMAIL) == usage_service.limit_for_user_doc(user) == expected
+
+
 class TestReserveAtomicity:
     def test_reserve_boundary_exactly_one_wins(self, db):
         db.users.insert_one({"email": EMAIL, "plan": "free"})  # limit 5
