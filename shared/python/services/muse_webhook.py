@@ -365,27 +365,29 @@ def _refresh_stored(db, counts, deadline):
     projection = {"source_job_id": 1, "content_hash": 1, "title_raw": 1,
                   "description_ref": 1, "description_text": 1}
     cap = min(60, worker.REREAD_PER_SHARD)
-    # Titles catch developers incorrectly classified by older readers. Leave
+    # Titles catch occupations incorrectly classified by older readers. Leave
     # part of each batch for the ordinary queue and fill unused slots either way.
-    software = {"$or": [
+    priority_roles = {"$or": [
         {"title_raw": {"$regex": r"\b(software|developer|full[ -]?stack|back[ -]?end|"
-                                 r"front[ -]?end|applications? architect)\b", "$options": "i"}},
+                                 r"front[ -]?end|applications? architect|integration architect|"
+                                 r"cloud network engineer|clerk|floral designer|stock assistant manager|"
+                                 r"grille? cook|prep cook|p?harmacy technician)\b", "$options": "i"}},
         {"role_family": "software_engineering"},
     ]}
     # Recheck short minimums first. Older readers could count a degree
     # substitution as the whole minimum for a senior posting.
     short = {"seniority": "senior", "requirements.jd.experience.min_years":
              {"$gte": 0, "$lte": 4}}
-    priority = list(db.job_postings.find({"$and": [stale, software, short]}, projection,
+    priority = list(db.job_postings.find({"$and": [stale, priority_roles, short]}, projection,
                                          max_time_ms=3000).limit(cap))
     if len(priority) < cap:
-        priority.extend(db.job_postings.find({"$and": [stale, software], "$nor": [short]},
+        priority.extend(db.job_postings.find({"$and": [stale, priority_roles], "$nor": [short]},
                                              projection, max_time_ms=3000).limit(cap - len(priority)))
     reserved = max(1, cap // 5) if cap > 1 else 0
     split = min(len(priority), cap - reserved)
     docs = priority[:split]
     if len(docs) < cap and time.monotonic() < deadline:
-        regular = db.job_postings.find({**stale, "$nor": [software]}, projection,
+        regular = db.job_postings.find({**stale, "$nor": [priority_roles]}, projection,
                                        max_time_ms=3000).limit(cap - split)
         docs.extend(regular)
         docs.extend(priority[split:split + cap - len(docs)])

@@ -314,16 +314,28 @@ def _title_slice(docs: List[Dict[str, Any]], titles: List[str], families: List[s
 
 
 def _neighbor_titles(families: Iterable[str]) -> str:
-    """Find technical roles whose stored family was inferred from incidental JD terms."""
-    if not set(families).intersection({"software_engineering", "devops", "data_engineering",
-                                       "data_science", "security", "qa"}):
-        return ""
-    return (r"\b(?:(?:cloud|devops|devsecops|platform|site reliability|sre|data|ml|ai|"
+    """Bounded extra title search while stored family indexes catch up."""
+    from services import fit_score
+    wanted = set(families)
+    patterns = []
+    if "retail" in wanted:
+        patterns.append(r"(?:grocery|dairy|bakery|frozen|produce|meat|deli|delicatessen|courtesy|"
+                        r"floral|pay station|fresh) clerk|floral designer|stock assistant manager")
+    if "hospitality" in wanted:
+        patterns.append(r"(?:grille?|prep) cook")
+    if "allied_health" in wanted:
+        patterns.append(r"p?harmacy technician")
+    if wanted.intersection({"software_engineering", "devops", "data_engineering",
+                            "data_science", "security", "qa"}):
+        patterns.append(fit_score.INTEGRATION_ARCHITECT.pattern)
+        patterns.append(
+            r"(?:cloud|devops|devsecops|platform|site reliability|sre|data|ml|ai|"
             r"machine learning|automation|infrastructure|software|back[ -]?end|full[ -]?stack)"
-            r"(?:[ /&-]+(?:platform|infrastructure|experience|automation|ai|ml|data|software|"
+            r"(?:[ /&-]+(?:network|platform|infrastructure|experience|automation|ai|ml|data|software|"
             r"reliability|solutions?|applications?|development|systems?)){0,2}"
             r"[ -]+(?:engineer(?:ing)?|developer|architect)|"
-            r"(?:servicenow|python|java|salesforce|applications?)[ -]+developer)\b")
+            r"(?:servicenow|python|java|salesforce|applications?)[ -]+developer")
+    return r"\b(?:" + "|".join(patterns) + r")\b" if patterns else ""
 
 
 def _senior_limit(view: Dict[str, Any]) -> Optional[int]:

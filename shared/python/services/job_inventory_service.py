@@ -200,7 +200,8 @@ NORMALIZATION_VERSION = 4
 # v19: physical engineering, prior internships, export rules and section boundaries.
 # v20: sales duties and registrations, physical engineering specialties.
 # v21: exclude years given in lieu of an education requirement.
-EXTRACTOR_VERSION = 21
+# v22: distinguish integration architecture, cloud networking and store occupations.
+EXTRACTOR_VERSION = 22
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -2022,6 +2023,11 @@ def mark_requirements_parsed(
             and _fs.classify_role(doc.get("title_raw")) == body_family):
         update["role_family"] = body_family
     if body_family or job_level:
+        # Previously a title the old reader missed inherited the body's family
+        # forever. Only a new reading confirmed independently by the title wins.
+        if (body_family and doc.get("role_family") not in {None, "other", body_family}
+                and role_family_of(doc.get("title_raw")) == body_family and body_family != "other"):
+            update["role_family"] = body_family
         if body_family and doc and (doc.get("role_family") or "other") == "other" \
                 and not _technical_title_given_a_non_technical_family(
                     doc.get("title_raw"), body_family) \
