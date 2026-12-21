@@ -208,6 +208,19 @@ def test_small_muse_result_is_scored_without_deferring_to_workday(db, location):
     assert result["jobs"][0]["location"] == location
 
 
+def test_muse_does_not_snapshot_a_title_score_during_ingest(db):
+    _seed(2, source="workday", tenant="acmewd")
+    db.job_postings.update_many({}, {"$set": {"origin": "muse"}})
+    pending = db.job_postings.find_one()
+    db.job_postings.update_one({"_id": pending["_id"]}, {"$set": {"requirements": None}})
+    payload = _payload(companies=["acmewd"], board="for_you")
+    result = feed.build_feed("workday", payload)
+    assert len(result["jobs"]) == 1
+    assert result["jobs"][0]["job_id"] != pending["job_id"]
+    db.job_postings.update_one({"_id": pending["_id"]}, {"$set": {"requirements": pending["requirements"]}})
+    assert len(feed.build_feed("workday", payload)["jobs"]) == 2
+
+
 def test_non_muse_workday_inventory_keeps_the_existing_threshold(db):
     _seed(1, source="workday", tenant="acmewd")
     assert feed.build_feed("workday", _payload()) is None

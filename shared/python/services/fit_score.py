@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.16"
+FIT_SCORE_VERSION = "fit-v2.17"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,7 @@ FIT_SCORE_VERSION = "fit-v2.16"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1127,7 +1127,7 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
         "operations analyst", "continuous improvement", "vendor manager",
         "process improvement", "facilities manager", "distribution center",
         "shift supervisor", "plant manager",
-        "distribution operations", "property manager", "inventory control",
+        "distribution operations", "property manager", "leasing manager", "inventory control",
         "logistics manager", "warehouse associate", "supply planner",
         "production planner", "materials manager",
     ],
@@ -1418,6 +1418,20 @@ _DATABASE_ROLE = re.compile(
 _INTRAWORD_HYPHEN = re.compile(r"(?<=[a-z0-9])-\s?(?=[a-z])")
 
 
+# Use the same bounded job titles for discovery and classification. Older
+# postings may still carry an unrelated family from the description.
+SPECIALIST_TITLES = {
+    "data_science": re.compile(
+        r"\b(?:(?:ai|ml|machine learning)[ -]+(?:agentic|agents?|frameworks?|platform)|"
+        r"agentic[ -]+ai|deep[ -]+learning(?: (?:and|&) image processing)?)"
+        r"[ -]+(?:engineer|developer)\b"),
+    "devops": re.compile(r"\bobservability[ -]+engineer\b"),
+    "software_engineering": re.compile(
+        r"\b(?:workday|salesforce|servicenow|mulesoft|api|enterprise|applications?)"
+        r"[ -]+integrations?[ -]+developer\b"),
+}
+
+
 INTEGRATION_ARCHITECT = re.compile(
     r"\b(?:data(?:\s*(?:and|&|/)\s*|\s+)|api\s+|enterprise\s+|applications?\s+)"
     r"integration architect\b")
@@ -1475,6 +1489,10 @@ def classify_role(text: Any) -> Optional[str]:
     specialty = engineering_specialty(blob)
     if specialty:
         return _specialty_family(specialty)
+    if "engineer" in blob or "developer" in blob:
+        for family, pattern in SPECIALIST_TITLES.items():
+            if pattern.search(blob) and not _names_a_physical_domain(blob):
+                return family
     # A machine, not a waiter. "server" is a hospitality title, and every
     # "SQL Server Developer", "Windows Server Administrator" and "Linux Server
     # Engineer" was being filed with the bartenders - hidden from the people
@@ -4582,6 +4600,10 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
         # Payroll is specific evidence for payroll work, but it is a shared
         # administrative duty on store management and sales descriptions.
         shared = {"payroll"} if family in {"retail", "sales"} else set()
+        # Monitoring operations or occupancy is not evidence of software
+        # observability. Keep monitoring specific for infrastructure jobs.
+        if family == "operations":
+            shared.add("monitoring")
         specific = set(_hard_skills(req_covered)) - shared
         if (family and family != "other" and backgrounds and family not in backgrounds
                 and not RELATED_FAMILIES.get(family, set()).intersection(backgrounds)

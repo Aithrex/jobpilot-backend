@@ -7,7 +7,7 @@ import os
 import re
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from urllib.parse import urlsplit
@@ -395,6 +395,32 @@ def _refresh_stored(db, counts, deadline):
                           deadline=deadline, stop=None, counts=counts, now=datetime.now(UTC))
 
 
+def _short_expiries(now):
+    window = timedelta(days=inventory.max_age_days_for(None, origin="muse"))
+    return {"source": "workday", "origin": "muse", "status": inventory.STATUS_ACTIVE,
+            "pinned": {"$ne": True}, "posted_at": {"$lte": now, "$gt": now - window},
+            "expire_at": {"$gt": now, "$lte": now + timedelta(days=7)},
+            "$expr": {"$lt": [{"$subtract": ["$expire_at", "$posted_at"]},
+                              int(window.total_seconds() * 1000)]}}
+
+
+def _extend_short_expiries(db, now):
+    """Repair old TTLs soonest first. Never refresh dates or reopen a job."""
+    query = _short_expiries(now)
+    rows = db.job_postings.find(query, {"posted_at": 1}, max_time_ms=3000).sort("expire_at", 1).limit(250)
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["posted_at"]].append(row["_id"])
+    changed = 0
+    window = timedelta(days=inventory.max_age_days_for(None, origin="muse"))
+    for posted, ids in groups.items():
+        result = db.job_postings.update_many(
+            {**query, "_id": {"$in": ids}, "posted_at": posted},
+            {"$set": {"expire_at": posted + window}})
+        changed += result.modified_count
+    return changed
+
+
 def drain():
     """A durable inbox. Claim one item at a time and recover expired leases."""
     if _mode()[0] != "on":
@@ -430,6 +456,11 @@ def drain():
                 unset["job"] = ""
         events.update_one({"_id": item["_id"], "lease": lease},
                           {"$set": fields, "$unset": unset})
+    try:
+        if time.monotonic() < deadline:
+            counts["retention_extended"] += _extend_short_expiries(db, datetime.now(UTC))
+    except Exception as exc:
+        logger.warning("Muse retention adjustment failed (%s)", type(exc).__name__)
     try:
         _refresh_stored(db, counts, min(deadline, time.monotonic() + 15))
     except Exception as exc:

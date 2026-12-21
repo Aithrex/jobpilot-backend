@@ -9,6 +9,35 @@ from services import job_inventory_service as inv
 
 
 @pytest.mark.parametrize("title,family", [
+    ("AI Agentic Engineer", "data_science"),
+    ("AI Frameworks Engineer", "data_science"),
+    ("AI Deep Learning and Image Processing Engineer", "data_science"),
+    ("Security Observability Engineer", "devops"),
+    ("Workday Integration Developer", "software_engineering"),
+    ("Salesforce Integrations Developer", "software_engineering"),
+])
+def test_specialist_titles_reach_software_profiles_even_with_stale_requirements(title, family):
+    assert re.search(feed._neighbor_titles(["software_engineering"]), title, re.I)
+    assert inv.role_family_of(title) == family
+    req = dict(fs.extract_requirements("Python, Docker and SQL.", title),
+               role_family="hr", score_version="fit-v2.16")
+    assert fs.effective_role_family(req, title) == family
+    assert "python" in fs._prepare_job({"title": title, "requirements": req})["reqs"]["required_skills"]
+
+
+def test_shared_operational_skills_do_not_prove_property_management():
+    title = "Leasing Manager (Floating), Multifamily"
+    req = dict(fs.extract_requirements("Minimum qualifications: documentation and monitoring.", title),
+               role_family="operations", required_skills=["compliance", "documentation", "monitoring", "customer service"])
+    for background, capped in [("Software Engineer", True), ("Property Manager", False)]:
+        result = fs.score_one(title=title, job={"requirements": req}, resume_titles=[background],
+                              resume_skills=req["required_skills"][:3], resume_years=5)
+        assert any(c["type"] == "occupation_evidence" for c in result["hard_constraints"]) == capped
+        if capped:
+            assert result["match_score"] < 50
+
+
+@pytest.mark.parametrize("title,family", [
     ("Meat Clerk", "retail"), ("Floral Designer", "retail"),
     ("Overnight Stock Assistant Manager", "retail"), ("Fast & Fresh Clerk", "retail"),
     ("Market Grille Cook", "hospitality"), ("harmacy Technician, Certified", "allied_health"),
