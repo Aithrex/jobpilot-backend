@@ -577,6 +577,10 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
     # Home-Remote" (stored `country_code: IN`) into US-only feeds as a remote
     # row of unknown country (live, 2026-10-03).
     country_iso = str(first.get("country_code") or "").strip().upper() if isinstance(first, dict) else ""
+    # Old inventory inferred US from an ambiguous state abbreviation.
+    if not country:
+        from services import us_geo
+        country_iso = us_geo.city_country(location) or country_iso
     work_mode = doc.get("work_mode") or ""
     ats = doc.get("ats") or ""
     url = str(doc.get("canonical_url") or "")
@@ -657,6 +661,11 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         "tech": doc.get("tech") or None,
         "_requirements": requirements,
     }
+    # A reversible display group only. Never replace the requisition or link.
+    profile = requirements or {}
+    digest = str(profile.get("content_hash") or "")
+    if int(profile.get("text_length") or 0) >= 1000 and re.fullmatch(r"[a-f0-9]{40}", digest):
+        row["description_fingerprint"] = digest
     # When the crawler first saw it: what "New since your last visit" compares
     # against `board_snapshot.load()["seen_through"]`.
     first_seen = doc.get("first_seen_at")

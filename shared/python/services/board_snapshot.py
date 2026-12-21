@@ -352,6 +352,63 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
     return report
 
 
+def _refresh_evidence(db, now, deadline):
+    """Prioritize recent affected cards during a reader upgrade.
+
+    The normal shard and Muse queues process the long tail. Reuse their full
+    stored-body path and content-hash guard. Never fetch during a user request.
+    """
+    from collections import Counter, defaultdict
+    from services import job_ingest_worker as worker, job_inventory_service as inv
+
+    cap = min(300, worker.REREAD_PER_SHARD)
+    if cap <= 0 or time.monotonic() >= deadline:
+        return
+    query = {
+        "status": inv.STATUS_ACTIVE, "body_state": worker.BODY_FULL,
+        "posted_at": {"$gte": now - timedelta(days=2)},
+        "requirements.extractor_version": {"$lt": inv.EXTRACTOR_VERSION},
+        "locations.country_code": {"$in": ["US", "", None]},
+    }
+    fields = {"source": 1, "source_job_id": 1, "content_hash": 1, "title_raw": 1,
+              "description_ref": 1, "description_text": 1}
+    # Use the existing status/date index. Only retrieve bodies for selected
+    # rows. Prioritize titles affected by changes in the current reader.
+    anchors = (r"\b(?:systems? engineer|development engineer|test automation engineer|"
+               r"hardware developer|data center|technical specialist|robotics|compiler|"
+               r"quantitative researcher|ios|android|software engineering intern)\b")
+    missing = {"seniority": {"$in": ["unknown", None, ""]}}
+    # Undated postings are eligible by first sighting, never a made-up date.
+    priority = r"\b(?:developer l\d|document control|barista|software engineer,? back[ -]?end)\b"
+    batches = [
+        {**missing, "posted_at": None, "first_seen_at": query["posted_at"], "cost_class": "free",
+         "title_raw": {"$regex": r"engineer|developer|specialist|analyst", "$options": "i"}},
+        {**missing, "title_raw": {"$regex": priority, "$options": "i"}},
+        {"title_raw": {"$regex": anchors, "$options": "i"}},
+        {**missing, "title_raw": {"$regex": r"engineer|developer|scientist|analyst", "$options": "i"}},
+        missing,
+    ]
+    pending = defaultdict(list)
+    chosen = set()
+    for match in batches:
+        if len(chosen) >= cap or time.monotonic() >= deadline:
+            break
+        rows = db.job_postings.find({**query, **match}, fields, max_time_ms=3500)
+        by_seen = "first_seen_at" in match
+        for doc in rows.sort("first_seen_at" if by_seen else "posted_at", -1).limit(20 if by_seen else cap):
+            if doc["_id"] in chosen or doc.get("source") not in worker.SOURCES:
+                continue
+            pending[doc["source"]].append((doc, doc.get("title_raw") or ""))
+            chosen.add(doc["_id"])
+            if len(chosen) >= cap:
+                break
+    counts = Counter()
+    for source, batch in pending.items():
+        worker._reread_stored(source, batch, deadline=deadline, stop=None, counts=counts, now=now)
+    if pending:
+        logger.info("board evidence refresh: %s", dict(counts))
+
+
 def refresh_due(*, budget_seconds: float = 540.0,
                 now: Optional[datetime] = None) -> Dict[str, Any]:
     """Rebuild the boards that are due, oldest request first, within budget.
@@ -373,6 +430,11 @@ def refresh_due(*, budget_seconds: float = 540.0,
             continue
         if _is_due(req["_id"], sig, int(params.get("tz_offset_minutes") or 0), now, db):
             due.append({"email": req["_id"], "params": params, "sig": sig})
+    if due and budget_seconds >= 60:
+        try:
+            _refresh_evidence(db, now, started + min(30, budget_seconds / 10))
+        except Exception as exc:
+            logger.warning("board evidence refresh skipped: %s", type(exc).__name__)
     built = 0
     for item in due:
         # At least one board per tick, so a slow box still makes progress.

@@ -16,7 +16,7 @@ class Evidence(NamedTuple):
 
 # Stop before recommendations and unrelated requisitions on scraped pages.
 _END = re.compile(
-    r"\b(?:other openings|related jobs|related job openings|latest opportunities|"
+    r"\b(?:other openings|other available roles|related jobs|related job openings|latest opportunities|"
     r"you may also like|similar jobs|previous post|next post)\b")
 _UNSAFE = re.compile(
     r"\b(?:do not apply|test req(?:uisition)?|multiple seniority levels|"
@@ -58,6 +58,8 @@ _MONTHS = re.compile(
     r"(?:experience\b|exp\.)")
 _YEARS = re.compile(
     r"(?:minimum of [a-z]+ \((\d{1,2})\) years of experience"
+    r"|minimum (?:of )?[a-z]+ \((\d{1,2})\) years? of [^.;]{0,100}?experience required"
+    r"|^job summary[: ]+(\d{1,2})\+ (?:yrs?|years?) (?:full[ -]?stack|back[ -]?end|front[ -]?end)\b"
     r"|experience:\s*(\d{1,2})\+? years(?=shift\b|$|[ .,])"
     r"|minimum (\d{1,2})-year experience\b"
     r"|experience (?:[\w&+#./-]+ ){1,6}\((\d{1,2})\+ years\)"
@@ -147,6 +149,9 @@ def read(title: str, body: str) -> Evidence:
             or _MIXED_PAGE.search(text) or text.count("the jobholder works as") > 1):
         return Evidence()
     bands = set()
+    # A posting open to junior and above admits entry candidates.
+    if re.search(r"(?:^|[•|:])\s*junior and above(?:$|\s*apply\b|[•|.])", text[:500]):
+        bands.add("entry")
     for pattern in (_FIELD, _ROLE):
         for match in pattern.finditer(text):
             value = next(g for g in match.groups() if g).replace("-", " ")

@@ -56,11 +56,11 @@ from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from services import jd_field_model, jd_level_evidence, jd_profile
+from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.17"
+FIT_SCORE_VERSION = "fit-v2.18"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,7 @@ FIT_SCORE_VERSION = "fit-v2.17"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", "fit-v2.16", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", "fit-v2.17", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -2914,6 +2914,14 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         "role_family": _specialty_family(specialty) if specialty else (
             classify_role(title_blob) or classify_role(_HR_CONTACT.sub(" ", skill_blob[:3000]))),
         "engineering_specialty": specialty,
+        "focus_area": role_focus.identify(title_blob, required_region),
+        "enrollment_required": bool(re.search(
+            r"\b(?:(?:must be|are required to be|must remain) (?:currently )?enrolled in"
+            r"|currently (?:enrolled in|pursuing) (?:an? )?(?:undergraduate |graduate )?degree"
+            r"|expected to continue enrollment in)\b", required_region)),
+        "citizenship_required": bool(re.search(
+            r"\b(?:requires? (?:a )?u\.?s\.? citizenship|u\.?s\.? citizenship (?:is )?required"
+            r"|must be a u\.?s\.? citizen)\b(?!\s*(?:,|or\b|/))", required_region)),
         # Title first, then the body, then the years the posting itself asks
         # for. Reading the level off "minimum 2 years of experience" is not an
         # inference - it is the posting's own requirement restated in the
@@ -4264,7 +4272,7 @@ def _build_explanation(score: int, band: str, reqs: Dict[str, Any],
     quotes, no accented characters (platform copy rule)."""
     parts: List[str] = [band.capitalize() + f" at {score} out of 100."]
     parts.extend(c["detail"] for c in constraints
-                 if c.get("type") == "license" and c["status"] != "met")
+                 if c.get("type") in ("license", "occupation_evidence") and c["status"] != "met")
     required = reqs.get("required_skills") or []
     if required:
         parts.append(
@@ -4278,7 +4286,7 @@ def _build_explanation(score: int, band: str, reqs: Dict[str, Any],
     if missing:
         parts.append(f"Not shown on your resume: {_humanize(missing, 4)}.")
     for c in constraints:
-        if c.get("status") == "missing" and c.get("type") != "license":
+        if c.get("status") == "missing" and c.get("type") not in ("license", "occupation_evidence"):
             parts.append(c.get("detail") or "")
     return " ".join(p for p in parts if p).strip()
 
@@ -4563,6 +4571,8 @@ def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
     if preferred_only:
         reqs = dict(reqs, required_years=None, job_level=title_level(job_title))
 
+    if "focus_area" not in reqs:
+        reqs = dict(reqs, focus_area=role_focus.identify(_norm(job_title)))
     return dict(job=job, reqs=reqs, job_title=job_title, job_location=job_location,
                 years=years, preferred_only=preferred_only, job_tax=job_taxonomy(job, reqs, job_title))
 
@@ -4591,9 +4601,26 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
     unrelated = unrelated and (req_cov < 0.35 or alignment.get("cross_domain"))
     constraints, license_ok = _hard_constraints(
         reqs, prof, severe_gap, location_bad, unrelated)
+    focus = role_focus.missing(reqs.get("focus_area"), prof.get("all_text") or "")
+    if focus:
+        constraints.append({
+            "type": "occupation_evidence", "status": "missing", "hard_requirement": False,
+            "cap": CONSTRAINT_CAPS["occupation_evidence"],
+            "detail": f"This role focuses on {focus}. Your resume shows too little evidence of that specialty.",
+        })
+    if reqs.get("citizenship_required"):
+        constraints.append({
+            "type": "citizenship", "status": "unknown", "hard_requirement": True,
+            "detail": "This posting requires US citizenship. Confirm that you meet this condition.",
+        })
+    if reqs.get("enrollment_required"):
+        constraints.append({
+            "type": "enrollment", "status": "unknown", "hard_requirement": True,
+            "detail": "Check the required enrollment dates and program against your current student status.",
+        })
     # A high experience or education score can dominate when the occupation
     # is unknown. Require several actual asks and evidence of both fields.
-    if (alignment.get("tier") == "unknown" and len(required) >= _MIN_COVERAGE_DENOM
+    if (not focus and alignment.get("tier") == "unknown" and len(required) >= _MIN_COVERAGE_DENOM
             and reqs.get("requirements_source") not in ("none", "preferred_only")):
         family = effective_role_family(reqs, job_title)
         backgrounds = set(prof.get("families") or ())
