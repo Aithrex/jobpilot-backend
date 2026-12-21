@@ -74,6 +74,21 @@ def drain():
     return scheduled_jobs.dispatch_scheduled("muse_ingest")["result"]
 
 
+def test_legacy_repair_reads_in_expiry_index_order(db, monkeypatch):
+    from services import muse_webhook
+    cursor = type(db.job_postings.find({}))
+    hints = []
+    original = cursor.hint
+
+    def record_hint(self, name):
+        hints.append(name)
+        return original(self, name)
+
+    monkeypatch.setattr(cursor, "hint", record_hint)
+    assert muse_webhook._extend_short_expiries(db, datetime.now(timezone.utc)) == 0
+    assert hints == [inventory.RETENTION_INDEX_NAME]
+
+
 def test_muse_uses_month_window_and_corrects_legacy_expiry_without_redating(app, db, event):
     assert send(app, event).status_code == 202
     drain()

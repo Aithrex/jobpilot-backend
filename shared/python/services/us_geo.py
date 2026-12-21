@@ -472,6 +472,18 @@ def state_position_match(location: str, *, loose: bool = False) -> bool:
                 or _STATE_POSITION_UPPER.search(text))
 
 
+def city_country(location: Any) -> str:
+    """Disambiguate city / ISO pairs that also look like US states.
+
+    Match a complete place only. A list of offices needs its own resolution.
+    """
+    place = re.sub(r"[\s,-]+", " ", str(location or "").lower()).strip()
+    for city, code in (("casablanca", "ma"), ("caesarea", "il")):
+        if place in (f"{city} {code}", f"{code} {city}"):
+            return code.upper()
+    return ""
+
+
 def has_foreign_marker(location: str) -> bool:
     """True when the string names a non-US country, province, ISO prefix or
     foreign hub city. Used by callers that need the signal without the full
@@ -479,7 +491,7 @@ def has_foreign_marker(location: str) -> bool:
     text = str(location or "")
     if not text.strip():
         return False
-    return bool(_NON_US_COUNTRY_RE.search(text)
+    return bool(city_country(text) or _NON_US_COUNTRY_RE.search(text)
                 or _CA_PROVINCE_RE.search(text)
                 or _FOREIGN_ISO_PREFIX_RE.search(text)
                 or _NON_US_CITY_RE.search(text))
@@ -506,6 +518,8 @@ def keep_us(location: Any,
         return hint in US_COUNTRY_OK
 
     raw = str(location or "").strip()
+    if city_country(raw):
+        return False
     if not raw:
         # No location at all: usually a remote-anywhere row. US-ness cannot be
         # proven either way, so only an explicit remote flag keeps it.

@@ -407,7 +407,10 @@ def _short_expiries(now):
 def _extend_short_expiries(db, now):
     """Repair old TTLs soonest first. Never refresh dates or reopen a job."""
     query = _short_expiries(now)
-    rows = db.job_postings.find(query, {"posted_at": 1}, max_time_ms=3000).sort("expire_at", 1).limit(250)
+    # The status/source index requires a blocking sort over all Workday rows.
+    # Stream the existing TTL index in order and stop at the first batch.
+    rows = (db.job_postings.find(query, {"posted_at": 1}, max_time_ms=3000)
+            .hint(inventory.RETENTION_INDEX_NAME).sort("expire_at", 1).limit(250))
     groups = defaultdict(list)
     for row in rows:
         groups[row["posted_at"]].append(row["_id"])

@@ -438,6 +438,10 @@ def resolve(loc: Any, *, title: Any = "") -> Tuple[str, str]:
     if code:
         return code, "country_field"
 
+    pair = us_geo.city_country(raw)
+    if pair:
+        return pair, "city_country"
+
     # 2. A rollup placeholder names no place. Stop before any heuristic can
     #    invent one from the digits.
     if is_multi_location(raw):

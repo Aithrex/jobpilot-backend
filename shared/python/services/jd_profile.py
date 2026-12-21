@@ -920,6 +920,32 @@ _LEVEL_HINTS: Sequence[Tuple[str, re.Pattern]] = (
 #: unseen JDs: 84% exact, 99% within one band (`scripts/eval_level_hints.py`).
 
 
+# Narrow duty patterns. These are display hints only and cannot affect eligibility.
+_SCOPE_HINTS = (
+    ("senior", re.compile(
+        r"\b(?:lead and support [\w ]{1,40} architecture|design the core primitives for identity"
+        r"|own and harden the backend|own the microcontroller firmware"
+        r"|job summary\s+[^.\n]{0,55}(?:technical|systems) architect)\b")),
+    ("entry", re.compile(
+        r"\b(?:create basic process documents in line with defined guidelines"
+        r"|craft beverages, keep the coffee shop stocked"
+        r"|develop and deliver code for assigned modules)\b")),
+    ("mid", re.compile(
+        r"\b(?:design and (?:operate (?:the )?(?:shared |cloud )?infrastructure"
+        r"|build (?:backend|distributed) systems)"
+        r"|work both independently and as part of a municipal project team"
+        r"|responsible for building, automating, and maintaining (?:the )?cloud infrastructure"
+        r"|design, develop, (?:modernize|test, deploy), and maintain"
+        r"|design, build, and maintain (?:the infrastructure|cloud environments)"
+        r"|own (?:and maintain the pipelines|production incidents through resolution"
+        r"|these systems end-to-end|complex, mission-critical systems)"
+        r"|responsible for designing, developing, and (?:supporting applications|testing database)"
+        r"|develop analytical models and reports|develop machine learning algorithms using"
+        r"|build [^.\n]{0,50}applications (?:with|using) typescript, react"
+        r"|hands-on repair experience[\s\S]{0,240}work independently with little direct supervision)\b")),
+)
+
+
 def read_level_hint(blob: str) -> Optional[Dict[str, str]]:
     """{level, basis} read from how the work is described, or None.
 
@@ -932,7 +958,7 @@ def read_level_hint(blob: str) -> Optional[Dict[str, str]]:
     if not text.strip():
         return None
     low = text.lower()
-    for level, rx in _LEVEL_HINTS:
+    for level, rx in _LEVEL_HINTS + _SCOPE_HINTS:
         m = rx.search(low)
         if m:
             sentence = next((sn for sn in _sentences(text) if m.group(0) in sn.lower()), m.group(0))

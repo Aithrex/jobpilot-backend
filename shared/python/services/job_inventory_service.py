@@ -201,7 +201,8 @@ NORMALIZATION_VERSION = 4
 # v20: sales duties and registrations, physical engineering specialties.
 # v21: exclude years given in lieu of an education requirement.
 # v22: distinguish integration architecture, cloud networking and store occupations.
-EXTRACTOR_VERSION = 22
+# v23: specialist evidence, enrollment checks, abbreviated minimums and scope hints.
+EXTRACTOR_VERSION = 23
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -1959,6 +1960,9 @@ def mark_requirements_parsed(
         "required_years": payload.get("required_years"),
         "required_degree_level": int(payload.get("required_degree_level") or 0),
         "role_family": _safe_family(payload.get("role_family")) or None,
+        "focus_area": _safe_family(payload.get("focus_area")) or None,
+        "citizenship_required": payload.get("citizenship_required") is True,
+        "enrollment_required": payload.get("enrollment_required") is True,
         "engineering_specialty": _safe_family(payload.get("engineering_specialty")) or None,
         "job_level": _safe_family(payload.get("job_level"), 20) or None,
         "industries": _safe_skills(payload.get("industries"), limit=20),
