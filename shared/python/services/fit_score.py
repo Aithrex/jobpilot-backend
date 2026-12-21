@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.18"
+FIT_SCORE_VERSION = "fit-v2.19"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,7 @@ FIT_SCORE_VERSION = "fit-v2.18"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", "fit-v2.16", "fit-v2.17", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1953,6 +1953,8 @@ def title_level(title: Any) -> Optional[str]:
     # consulting experience)" read `senior` off the bare 3 (live, 2026-10-02).
     # `level_from_signals` still reads those years - as years.
     t = _YEARS_IN_TITLE.sub(" ", t)
+    if "mgr" in t:
+        t = re.sub(r"\bmgr\b\.?", "manager", t)
     # Demotions and promotions that the ordered scan below would get wrong.
     if _JUNIOR_WORD_IS_SENIOR.search(t):
         return "director" if re.search(
@@ -4549,6 +4551,13 @@ def score(resume: Dict[str, Any], job: Dict[str, Any],
     return _score_prepared(prof, **_prepare_job(job or {}))
 
 
+def abbreviated_manager_level(title, level):
+    """Reconcile older generic manager grades with the engineering ladder."""
+    if level == "mid" and "mgr" in str(title or "").lower() and title_level(title) == "senior":
+        return "senior"
+    return level
+
+
 def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
     """Resolve requirements and role taxonomy once per posting, independent of the candidate."""
     jd_text = str(job.get("description") or job.get("jd_text") or "")
@@ -4571,6 +4580,9 @@ def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
     if preferred_only:
         reqs = dict(reqs, required_years=None, job_level=title_level(job_title))
 
+    level = abbreviated_manager_level(job_title, reqs.get("job_level"))
+    if level != reqs.get("job_level"):
+        reqs = dict(reqs, job_level=level)
     if "focus_area" not in reqs:
         reqs = dict(reqs, focus_area=role_focus.identify(_norm(job_title)))
     return dict(job=job, reqs=reqs, job_title=job_title, job_location=job_location,
@@ -4607,6 +4619,19 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
             "type": "occupation_evidence", "status": "missing", "hard_requirement": False,
             "cap": CONSTRAINT_CAPS["occupation_evidence"],
             "detail": f"This role focuses on {focus}. Your resume shows too little evidence of that specialty.",
+        })
+    # A completed doctorate is a specific credential. An internship can be
+    # seeking students still pursuing one. Missing education is inconclusive.
+    education = (reqs.get("jd") or {}).get("education") or {}
+    if (education.get("min_level") == 4 and reqs.get("required_degree_level") == 4
+            and education.get("equivalent_experience_accepted") is False
+            and reqs.get("job_level") != "intern" and not reqs.get("enrollment_required")
+            and 0 < (prof.get("degree_level") or 0) < 4):
+        constraints.append({
+            "type": "occupation_evidence", "status": "missing", "hard_requirement": False,
+            "cap": CONSTRAINT_CAPS["occupation_evidence"],
+            "detail": "The posting lists a doctorate as the minimum. Your resume shows a lower degree. "
+                      "Check the education requirement before applying.",
         })
     if reqs.get("citizenship_required"):
         constraints.append({

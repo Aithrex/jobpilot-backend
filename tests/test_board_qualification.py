@@ -95,3 +95,46 @@ def test_citizenship_is_an_unverified_check_and_respects_alternatives():
                                   ("Must be a US citizen or permanent resident", False)]:
         req = fit.extract_requirements(requirement, "Software Engineer Intern")
         assert req["citizenship_required"] is expected
+
+
+@pytest.mark.parametrize("title", ["Software Engineering Mgr - L5", "Mgr, Software Engineering"])
+def test_manager_abbreviation_matches_full_title_even_in_old_inventory(title):
+    assert fit.title_level(title) == fit.title_level(title.replace("Mgr", "Manager")) == "senior"
+    old = dict(fit.extract_requirements("Build software in Python.", title), job_level="mid")
+    row = feed._row_from_posting({"title_raw": title, "posted_at": datetime.now(timezone.utc),
+                                  "seniority": "mid", "requirements": old}, tz_offset=0)
+    assert row["seniority"] == row["_requirements"]["job_level"] == "senior"
+    assert old["job_level"] == "mid"
+    assert fit.title_level("Business Development Mgr") == "mid"
+
+
+@pytest.mark.parametrize("degree,equivalent,level,cap", [
+    (3, False, "unknown", True), (4, False, "unknown", False),
+    (3, True, "unknown", False), (3, False, "intern", False),
+    (0, False, "unknown", False),
+])
+def test_doctoral_requirement_is_not_a_good_match_without_evidence(degree, equivalent, level, cap):
+    req = fit.extract_requirements("Requirements: Python, AWS, SQL.", "Software Engineer")
+    req = dict(req, job_level=level, required_degree_level=4,
+               jd={**req["jd"], "education": {"min_level": 4, "equivalent_experience_accepted": equivalent}})
+    profile = fit._profile_from_skills(["Python", "AWS", "SQL"], ["Software Engineer"], 4)
+    profile["degree_level"] = degree
+    result = fit.score({}, {"title": "Software Engineer", "requirements": req}, profile)
+    assert any(c.get("type") == "occupation_evidence" and "doctorate" in c["detail"]
+               for c in result["hard_constraints"]) == cap
+    if cap:
+        assert result["score"] <= 49
+        assert "doctorate" in result["explanation"]
+
+
+def test_employer_override_is_scoped_to_verified_host_and_board():
+    from services import employer_display
+    for path, expected in [
+        ("jobs.ashbyhq.com/centerfield/abc", "Centerfield"),
+        ("jobs.ashbyhq.com/another/abc", None),
+        ("jobs.ashbyhq.com.invalid/centerfield/abc", None),
+    ]:
+        row = {"employer_name": "BUSINESS INFORMATION TECHNOLOGY SOLUTIONS COM INC D B A ABT SOLUTIONS",
+               "apply_link": "https://" + path}
+        verdict = employer_display.display_name_for(row)
+        assert (verdict or {}).get("name") == expected

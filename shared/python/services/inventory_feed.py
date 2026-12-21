@@ -593,6 +593,11 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         seniority = _requirements_level(doc.get("requirements"), doc.get("title_raw"),
                                         doc.get("employer_name")) or seniority
     requirements = doc.get("requirements") or None
+    if seniority == "mid" and "mgr" in str(doc.get("title_raw") or "").lower() and not doc.get("level_evidence"):
+        from services import fit_score
+        seniority = fit_score.abbreviated_manager_level(doc.get("title_raw"), seniority)
+        if requirements and seniority == "senior":
+            requirements = dict(requirements, job_level=seniority)
     # A bank can publish the same requisition under different legal names.
     # Correct corporate ranks before deduplication so any copy scores alike.
     if seniority in ("executive", "director") and not doc.get("level_evidence"):

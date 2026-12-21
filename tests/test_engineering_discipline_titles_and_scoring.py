@@ -320,7 +320,7 @@ class TestLexiconCollisions:
         assert "power systems analysis" not in fit_score.find_skills("LDO voltage regulation design")
 
     def test_version_bump_keeps_stored_profiles_valid(self):
-        assert fit_score.FIT_SCORE_VERSION == "fit-v2.18"
+        assert fit_score.FIT_SCORE_VERSION == "fit-v2.19"
         assert "fit-v2.16" in fit_score._COMPATIBLE_REQUIREMENT_VERSIONS
         assert "fit-v2.15" in fit_score._COMPATIBLE_REQUIREMENT_VERSIONS
         assert "fit-v2.12" in fit_score._COMPATIBLE_REQUIREMENT_VERSIONS
