@@ -217,6 +217,12 @@ def display_name_for(row: Dict[str, Any], *,
     """
     current = str(row.get("employer_name") or "").strip()
 
+    # This Ashby board and its full descriptions identify Centerfield.
+    # The unrelated registry name may be legitimate on another board.
+    if (current.upper() == "BUSINESS INFORMATION TECHNOLOGY SOLUTIONS COM INC D B A ABT SOLUTIONS"
+            and str(row.get("apply_link") or "").startswith("https://jobs.ashbyhq.com/centerfield/")):
+        return {"name": "Centerfield", "source": SOURCE_IDENTITY_OVERRIDE}
+
     fixed = correct_name(current)
     if fixed and fixed != current:
         return {"name": fixed, "source": SOURCE_IDENTITY_OVERRIDE}
