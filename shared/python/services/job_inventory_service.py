@@ -260,9 +260,9 @@ EARLY_CAREER_LEVELS = frozenset({"intern", "entry"})
 EARLY_CAREER_MAX_AGE_DAYS = _env_int("JOB_INVENTORY_EARLY_CAREER_MAX_AGE_DAYS", 30)
 
 
-def max_age_days_for(seniority: Any) -> int:
-    """How long a posting at this level stays in the inventory."""
-    if str(seniority or "").strip().lower() in EARLY_CAREER_LEVELS:
+def max_age_days_for(seniority: Any, *, origin: Any = None) -> int:
+    """Muse supplies full descriptions. Keep them for the longer board window."""
+    if origin == "muse" or str(seniority or "").strip().lower() in EARLY_CAREER_LEVELS:
         return max(EARLY_CAREER_MAX_AGE_DAYS, MAX_INVENTORY_AGE_DAYS)
     return MAX_INVENTORY_AGE_DAYS
 RETENTION_DAYS_AFTER_CLOSE = _env_int("JOB_INVENTORY_RETENTION_DAYS", 2)
@@ -1408,7 +1408,7 @@ def upsert_posting(
     # Set provenance atomically so a crash cannot leave a Muse-supplied body
     # eligible for an outbound probe. Never accept this flag from a payload.
     if muse_delivery and doc["source"] == "workday":
-        mutable["origin"] = "muse"
+        doc["origin"] = mutable["origin"] = "muse"
     # A write that knows no date must not erase one we know (ADR-001 says an
     # unknown date is never INVENTED; it must not be invented as "unknown"
     # either). Undated: the date fields are set on insert only.
@@ -1459,7 +1459,8 @@ def upsert_posting(
             # ON INSERT ONLY. In `$set` a re-crawl would hand a pinned posting
             # its expiry back, and the TTL index would delete a job somebody
             # applied to. See `retention_expiry`.
-            "expire_at": retention_expiry(doc.get("posted_at"), now, doc.get("seniority")),
+            "expire_at": retention_expiry(doc.get("posted_at"), now, doc.get("seniority"),
+                                          origin=doc.get("origin")),
         },
         # A posting re-observed as live must NOT keep a retention stamp.
         # (purge_at is absent from $set, so there is no operator conflict.)
@@ -1664,7 +1665,7 @@ def _resume_sighting(key: Dict[str, Any], job_id: str, doc: Dict[str, Any],
     if first is not None and first < now:
         restore["first_seen_at"] = first
         restore["expire_at"] = retention_expiry(
-            doc.get("posted_at"), now, doc.get("seniority"), first_seen=first)
+            doc.get("posted_at"), now, doc.get("seniority"), first_seen=first, origin=doc.get("origin"))
     old_id = _safe_str(prior.get("job_id"), 64)
     if old_id and old_id != job_id and not _postings().find_one(
             {"job_id": old_id}, {"_id": 1}):
@@ -1995,7 +1996,7 @@ def mark_requirements_parsed(
     doc = _postings().find_one(
         {"source": _safe_key(source, 60),
          "source_job_id": _safe_str(source_job_id, 200)},
-        {"_id": 0, "role_family": 1, "tech": 1, "seniority": 1,
+        {"_id": 0, "role_family": 1, "tech": 1, "seniority": 1, "origin": 1,
          "posted_at": 1, "first_seen_at": 1, "title_raw": 1, "employer_name": 1,
          "level_evidence": 1, "source_job_id": 1, "canonical_url": 1, "content_hash": 1},
     ) or {}
@@ -2053,7 +2054,7 @@ def mark_requirements_parsed(
                 # Applied as its own write, below, guarded so a PINNED posting
                 # - which carries no `expire_at` by design - is never given one.
                 level_expiry = retention_expiry(
-                    doc.get("posted_at") or doc.get("first_seen_at"), now, job_level)
+                    doc.get("posted_at") or doc.get("first_seen_at"), now, job_level, origin=doc.get("origin"))
             if isinstance(doc.get("tech"), dict):
                 update["tech.seniority"] = job_level
                 if stored["required_years"] is not None:
@@ -2161,7 +2162,7 @@ def relevel_from_title(source: str, source_job_id: str, *,
            "source_job_id": _safe_str(source_job_id, 200)}
     doc = _postings().find_one(key, {
         "_id": 0, "title_raw": 1, "employer_name": 1, "seniority": 1, "tech": 1,
-        "posted_at": 1, "first_seen_at": 1, "requirements.required_years": 1}) or {}
+        "posted_at": 1, "first_seen_at": 1, "origin": 1, "requirements.required_years": 1}) or {}
     if not doc:
         return None
     old = doc.get("seniority") or SENIORITY_UNKNOWN
@@ -2177,7 +2178,7 @@ def relevel_from_title(source: str, source_job_id: str, *,
     _postings().update_one(
         {**key, "expire_at": {"$exists": True}, "pinned": {"$ne": True}},
         {"$set": {"expire_at": retention_expiry(
-            doc.get("posted_at") or doc.get("first_seen_at"), now, new)}})
+            doc.get("posted_at") or doc.get("first_seen_at"), now, new, origin=doc.get("origin"))}})
     return old, new
 
 
@@ -2391,7 +2392,7 @@ def is_pinned(job_id: str) -> bool:
 # has CLOSED, which dates alone cannot see.
 
 def retention_expiry(posted_at: Any, now: datetime, seniority: Any = None,
-                     *, first_seen: Optional[datetime] = None) -> datetime:
+                     *, first_seen: Optional[datetime] = None, origin: Any = None) -> datetime:
     """When a posting first seen at ``now`` stops being worth storing.
 
     Anchored on the posting's own date, never later than ``now``: a board that
@@ -2408,7 +2409,7 @@ def retention_expiry(posted_at: Any, now: datetime, seniority: Any = None,
         anchor = posted
     elif posted is None and seen is not None and seen < now:
         anchor = seen
-    return max(anchor + timedelta(days=max_age_days_for(seniority)),
+    return max(anchor + timedelta(days=max_age_days_for(seniority, origin=origin)),
                now + timedelta(hours=RELISTED_MIN_LIFETIME_HOURS))
 
 
@@ -2456,7 +2457,7 @@ def backfill_retention_expiry(*, batch: int = 5000) -> int:
         if last_id is not None:
             page["_id"] = {"$gt": last_id}
         rows = list(_postings().find(
-            page, {"_id": 1, "posted_at": 1, "first_seen_at": 1, "seniority": 1})
+            page, {"_id": 1, "posted_at": 1, "first_seen_at": 1, "seniority": 1, "origin": 1})
             .sort("_id", 1).limit(max(1, int(batch))))
         if not rows:
             return written
@@ -2466,7 +2467,7 @@ def backfill_retention_expiry(*, batch: int = 5000) -> int:
             first = _safe_dt(row.get("first_seen_at"))
             posted = _safe_dt(row.get("posted_at"))
             anchor = min(posted, first) if posted else first
-            window = timedelta(days=max_age_days_for(row.get("seniority")))
+            window = timedelta(days=max_age_days_for(row.get("seniority"), origin=row.get("origin")))
             by_expiry.setdefault(_ceil_hour(anchor + window), []).append(row["_id"])
         for expiry, ids in by_expiry.items():
             res = _postings().update_many({"_id": {"$in": ids}, **missing},
@@ -2530,14 +2531,12 @@ def expire_aged_postings(
     if max_age_days is not None:
         aged = {"status": STATUS_ACTIVE, **_older_than(max_age_days)}
     else:
-        # Per level: intern/entry keep `EARLY_CAREER_MAX_AGE_DAYS`, the rest
-        # `MAX_INVENTORY_AGE_DAYS` (see `max_age_days_for`).
+        # Match the Mongo TTL policy, including the longer Muse window.
         early = sorted(EARLY_CAREER_LEVELS)
         aged = {"status": STATUS_ACTIVE, "$or": [
-            {"$and": [{"seniority": {"$nin": early}},
+            {"$and": [{"seniority": {"$nin": early}, "origin": {"$ne": "muse"}},
                       _older_than(max_age_days_for(None))]},
-            {"$and": [{"seniority": {"$in": early}},
-                      _older_than(max_age_days_for("entry"))]},
+            _older_than(max_age_days_for("entry")),
         ]}
     closure = {"$set": {
         "status": STATUS_CLOSED,

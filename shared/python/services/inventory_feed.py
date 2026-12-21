@@ -328,6 +328,7 @@ def _neighbor_titles(families: Iterable[str]) -> str:
     if wanted.intersection({"software_engineering", "devops", "data_engineering",
                             "data_science", "security", "qa"}):
         patterns.append(fit_score.INTEGRATION_ARCHITECT.pattern)
+        patterns.extend(pattern.pattern for pattern in fit_score.SPECIALIST_TITLES.values())
         patterns.append(
             r"(?:cloud|devops|devsecops|platform|site reliability|sre|data|ml|ai|"
             r"machine learning|automation|infrastructure|software|back[ -]?end|full[ -]?stack)"
@@ -1347,6 +1348,11 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     has_muse_result = False
     for doc in docs:
         if _contradicts_its_family(doc):
+            continue
+        # Muse delivers a full JD. Between upsert and parsing, a title-only
+        # score could otherwise survive in the board cache for a full cycle.
+        if doc.get("origin") == "muse" and not doc.get("requirements"):
+            has_muse_result = True
             continue
         row = _row_from_posting(doc, tz_offset=tz_offset)
         if row is None:

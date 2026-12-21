@@ -74,6 +74,29 @@ def drain():
     return scheduled_jobs.dispatch_scheduled("muse_ingest")["result"]
 
 
+def test_muse_uses_month_window_and_corrects_legacy_expiry_without_redating(app, db, event):
+    assert send(app, event).status_code == 202
+    drain()
+    doc = db.job_postings.find_one()
+    published = doc["posted_at"]
+    target = published + timedelta(days=30)
+    assert doc["expire_at"] == target
+    legacy = published + timedelta(days=7)
+    db.job_postings.update_one({}, {"$set": {"expire_at": legacy}})
+    for i, fields in enumerate([{"pinned": True}, {"status": "closed"}, {"origin": "crawler"}]):
+        db.job_postings.insert_one({**doc, "_id": str(i), "source_job_id": str(i),
+                                    "job_id": str(i), "expire_at": legacy, **fields})
+    drain()
+    assert db.job_postings.count_documents({"expire_at": legacy}) == 3
+    assert db.job_postings.find_one({"_id": doc["_id"]})["expire_at"] == target
+    drain()
+    inventory.expire_aged_postings(now=(published + timedelta(days=9)).replace(tzinfo=timezone.utc))
+    live = db.job_postings.find_one({"_id": doc["_id"]})
+    assert live["posted_at"] == published and live["expire_at"] == target and live["status"] == "active"
+    inventory.expire_aged_postings(now=(published + timedelta(days=31)).replace(tzinfo=timezone.utc))
+    assert db.job_postings.find_one({"_id": doc["_id"]})["status"] == "closed"
+
+
 def test_bearer_dry_run_and_delivery(app, db, event, monkeypatch):
     monkeypatch.delenv("MUSE_WEBHOOK_SECRET")
     monkeypatch.setenv("MUSE_WEBHOOK_AUTH", "bearer")
