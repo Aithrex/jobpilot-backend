@@ -380,7 +380,18 @@ def _refresh_evidence(db, now, deadline):
     missing = {"seniority": {"$in": ["unknown", None, ""]}}
     # Undated postings are eligible by first sighting, never a made-up date.
     priority = r"\b(?:developer l\d|document control|barista|software engineer,? back[ -]?end)\b"
+    # A technical triage misread can suppress a complete job anywhere in
+    # the visible month. Reuse the bounded, content-guarded worker queue.
     batches = [
+        {"posted_at": {"$gte": now - timedelta(days=30)},
+         "title_raw": {"$regex": r"\b(?:engineer|developer|administrator|technician)\b", "$options": "i"},
+         "requirements.required_skills": "patient assessment"},
+        {"posted_at": {"$gte": now - timedelta(days=30)},
+         "title_raw": {"$regex": r"\b(?:software engineer,? ptt|software solutions engineer|"
+                                 r"forward deployed engineer|cloud support engineer)\b", "$options": "i"}},
+        {"posted_at": {"$gte": now - timedelta(days=30)},
+         "title_raw": {"$regex": r"\bsoftware engineer$", "$options": "i"},
+         "requirements.required_skills": {"$size": 2}},
         {"title_raw": {"$regex": r"\b(?:site reliability engineer|applications? engineer|"
                                   r"member of (?:the )?technical staff|full[ -]stack developer|"
                                   r"software engineer,? commerce|wafer yield|voice ai)\b", "$options": "i"}},

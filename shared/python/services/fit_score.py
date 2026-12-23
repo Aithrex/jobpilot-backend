@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.21"
+FIT_SCORE_VERSION = "fit-v2.22"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,7 @@ FIT_SCORE_VERSION = "fit-v2.21"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -335,7 +335,7 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "serverless": ["serverless", "lambda functions", "azure functions", "cloud functions"],
     "monitoring": ["monitoring", "observability", "datadog", "prometheus", "grafana",
                    "opentelemetry", "distributed tracing", "elk stack", "kibana",
-                   "new relic", "dynatrace", "appdynamics"],
+                   "new relic", "dynatrace", "appdynamics", "monitor application performance"],
     # --- data science / ml ------------------------------------------------
     "machine learning": ["machine learning", "ml models", "feature engineering",
                          "supervised learning", "unsupervised learning",
@@ -546,7 +546,7 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "manual testing": ["manual testing", "exploratory testing", "test cases"],
     "penetration testing": ["penetration testing", "pen testing", "ethical hacking"],
     "siem": ["siem", "splunk", "security monitoring"],
-    "incident response": ["incident response", "threat detection"],
+    "incident response": ["incident response", "threat detection", "production incidents"],
     "compliance": ["compliance", "soc 2", "iso 27001", "hipaa", "gdpr", "pci dss"],
     # --- product / process ------------------------------------------------
     "agile": ["agile", "scrum", "kanban", "sprint planning"],
@@ -577,7 +577,7 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "adobe creative suite": ["photoshop", "illustrator", "indesign", "adobe creative"],
     # --- healthcare / nursing --------------------------------------------
     "patient care": ["patient care", "direct patient care", "bedside care"],
-    "patient assessment": ["patient assessment", "clinical assessment", "triage"],
+    "patient assessment": ["patient assessment", "clinical assessment", "patient triage", "clinical triage"],
     "medication administration": ["medication administration", "medication management",
                                   "iv therapy", "administering medication"],
     "electronic health records": ["electronic health record", "electronic health records",
@@ -708,6 +708,10 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "authentication": ["jwt", "json web token", "json web tokens", "oauth2", "oauth 2.0",
                        "openid connect", "rbac", "role-based access control",
                        "role based access control"],
+    "software testing": ["software testing", "software system testing", "regression testing",
+                         "regression tests", "regression test plans"],
+    "performance testing": ["load testing", "performance tests", "load tests", "load test plans",
+                            "load and acceptance test plans"],
     "unit testing": ["junit", "jest", "mockito", "vitest", "mocha", "integration testing",
                      "test-driven development", "test driven development", "unit tests"],
     "api testing": ["postman", "api testing", "supertest", "rest-assured"],
@@ -754,6 +758,10 @@ def canonical_stored_skill(value: str) -> str:
 # Ultra-short skills cannot use plain word boundaries ("go" is in "go to
 # market", "r" is everywhere). They are matched only next to a domain cue.
 _SHORT_SKILLS: Dict[str, Tuple[re.Pattern, re.Pattern]] = {
+    "patient assessment": (
+        re.compile(r"\btriage\b"),
+        re.compile(r"\b(?:patients?|nurs(?:e|ing)|emergency room|emergency department|clinical care|vital signs)\b"),
+    ),
     "go": (
         re.compile(r"(?<![A-Za-z0-9_])go(?![A-Za-z0-9_])"),
         re.compile(r"(program|language|develop|engineer|backend|back end|"
@@ -2881,8 +2889,9 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         skill_blob = re.sub(r"\breporting (?:and financial systems|requirements)\b", " ", skill_blob)
     required_region, preferred_region = _split_sections(skill_blob)
     pref_skills = find_skills(preferred_region)
-    req_skills = [s for s in find_skills(title_blob + "\n" + required_region)
-                  if s not in set(pref_skills)]
+    req_skills = find_skills(title_blob + "\n" + required_region)
+    # A second mention under preferred cannot cancel an explicit requirement.
+    pref_skills = [s for s in pref_skills if s not in req_skills]
     source = "sectioned"
     if not req_skills and pref_skills:
         # A posting that only has a "nice to have" block still asks for those.
@@ -2919,6 +2928,19 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
                                 find_skills=find_skills, raw_text=jd_text)
     if reading.minimum is not None:
         jd["experience"].update(min_years=reading.minimum, max_years=reading.maximum)
+    # A master's degree may replace the experience attached to the
+    # bachelor's path. Keep the two paths together through storage.
+    alternative = re.search(
+        r"\bbachelor(?:'s|s)?(?: degree)?\s*(?:\+|and|with|plus)\s*(\d{1,2})\s+"
+        r"(years?|months?)(?: of)?(?: (?:relevant |related |work )?experience)?"
+        r"[\s,;.-]+or[\s,;.-]+(?:an? )?master(?:'s|s)?(?: degree)?(?=[ \t]*(?:[.,;]|\n|$))",
+        required_region)
+    if alternative:
+        amount = int(alternative[1])
+        years = amount / 12 if alternative[2].startswith("month") else amount
+        if 0 < years <= 15 and years == int(years) and (required_years is None or required_years <= years):
+            jd["education"].update(min_level=2, masters_waives_years=True)
+            required_years = jd["experience"]["min_years"] = int(years)
     if duties != jd_text:
         jd["additional_skills"] = jd_profile.read_additional_skills(
             skill_blob, find_skills(skill_blob), duties)
@@ -3626,6 +3648,24 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
         align["detail"] = ("A technician or support role; your background is "
                            "engineering-level work.")
         align["source"] = "role_level"
+
+    # Customer-facing implementation can require production engineering.
+    # A title alone, product demos or a skills list cannot establish it.
+    if (tier == "unrelated" and not align.get("cross_domain")
+            and re.search(r"\b(?:forward deployed|(?:software|ai) solutions?) engineer\b", _norm(job_title))
+            and not re.search(r"\b(?:sales|gtm|revops|advertising|ads)\b", _norm(job_title))
+            and set(prof.get("families") or ()) & {"software_engineering", "devops", "data_engineering"}):
+        implementation = {"python", "java", "typescript", "javascript", "go", "c#", "c++",
+                          "node.js", "react", "sql", "rest api", "ci/cd", "microservices",
+                          "distributed systems", "kubernetes", "docker", "terraform"}
+        common = implementation.intersection(reqs.get("required_skills") or ())
+        applied = common.intersection(prof.get("experience_skills") or ())
+        if len(applied) >= 2 and len(common) >= 3:
+            tier, weight = "adjacent_specialty", 0.78
+            align = dict(align, tier=tier, weight=weight, matched=None,
+                         source="implementation_skills",
+                         detail="Customer-facing engineering uses your hands-on work in "
+                                + ", ".join(sorted(applied)[:3]) + ".")
 
     # Tie-break, capped so it can never promote a tier.
     job_tokens = _title_tokens(job_title)
@@ -4598,6 +4638,14 @@ def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
         if engineering_specialty(_norm(job_title), _norm(jd_text)) == "architecture":
             reqs = dict(reqs, engineering_specialty="architecture", role_family="software_engineering")
 
+    if reqs.get("score_version") != FIT_SCORE_VERSION and re.search(
+            r"\b(?:engineer|developer|devops|systems? administrator|network operations)\b",
+            job_title, re.I):
+        # Legacy readers mapped every occurrence of triage to a clinical skill.
+        for key in ("required_skills", "preferred_skills"):
+            if "patient assessment" in (reqs.get(key) or []):
+                reqs = {**reqs, key: [s for s in reqs[key] if s != "patient assessment"]}
+
     # Keep the historical preferred-years fallback in extraction for callers
     # that use it as a hint. It must never create a minimum or a seniority gap.
     years = (reqs.get("jd") or {}).get("experience") or {}
@@ -4646,6 +4694,9 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
                     job_title: str, job_location: str, years: Dict[str, Any],
                     preferred_only: bool, job_tax: Dict[str, Any]) -> Dict[str, Any]:
     jd = reqs.get("jd") or {}
+    degree_path = (jd.get("education") or {}).get("masters_waives_years")
+    if degree_path and (prof.get("degree_level") or 0) >= 3:
+        reqs = dict(reqs, required_years=0)
     groups = jd.get("skill_alternatives") if jd.get("v") == jd_profile.JD_PROFILE_VERSION else None
     required = _resolve_choices(reqs.get("required_skills") or [], groups, prof)
     preferred = _resolve_choices(reqs.get("preferred_skills") or [], groups, prof)
@@ -4660,6 +4711,8 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
     pref_pts = (pref_cov * COMPONENT_MAX["preferred_skills"]) if preferred else 0.0
     exp_pts, exp_detail, severe_gap, exp_known = _score_experience(
         reqs, prof, alignment)
+    if degree_path and reqs.get("required_years") == 0:
+        exp_detail = "Your degree satisfies the alternative to the stated experience requirement."
     if preferred_only and not exp_known:
         exp_detail = f"The stated experience is preferred ({years['preferred_years']} years)."
     dom_pts, dom_detail, dom_known = _score_domain(reqs, prof)

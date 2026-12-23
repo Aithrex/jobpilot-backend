@@ -147,6 +147,24 @@ def test_saturated_own_level_still_fetches_preferred_titles(board, monkeypatch):
     assert "title" in _ids()
 
 
+def test_specialty_retrieval_requires_applied_skills_on_one_resume(board, monkeypatch):
+    board("base", "Software Engineer")
+    for key, title in [("bridge", "Cloud Systems Specialist"), ("noise", "Sales Associate"),
+                       ("split", "Cloud Systems Specialist")]:
+        board(key, title, "other", tech={"role_specialties": ["cloud_engineering"]})
+        skills = ["aws", "terraform", "docker"] if key != "split" else ["aws", "java", "go"]
+        inv._postings().update_one({"job_id": key}, {"$set": {"requirements.required_skills": skills}})
+    for key, title in [("grid", "Grid Resilience and DC Distribution Engineer"),
+                       ("lab", "Scientific Analyst, Observatory"), ("bio", "Biosignal Engineer")]:
+        board(key, title, "other", tech={"role_specialties": ["cloud_engineering"]})
+        inv._postings().update_one({"job_id": key},
+                                   {"$set": {"requirements.required_skills": ["aws", "terraform", "docker"]}})
+    monkeypatch.setattr(feed, "_build_profile", lambda *args: {"_profiles": [
+        {"profile": {"families": {"software_engineering"}, "tech": {"role_specialties": ["cloud_engineering"]},
+                     "experience_skills": skills}} for skills in ({"aws", "terraform", "docker"}, {"java", "go"})]})
+    assert _ids() == {"base", "bridge"}
+
+
 def test_missing_family_lookup_keeps_original_board(board, monkeypatch):
     board("base", "Software Engineer")
     board("target", "React Developer (Digital Marketing)", "marketing")
