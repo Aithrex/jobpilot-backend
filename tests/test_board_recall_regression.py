@@ -105,5 +105,9 @@ def test_duplicate_winner_uses_current_full_requirements_and_stable_identity():
     new = dict(base, job_id="b", _requirements={"extractor_version": inv.EXTRACTOR_VERSION})
     for pair in ([old, new], [new, old]):
         assert feed._dedupe(pair)[0]["job_id"] == "b"
+    new["employer_name"] = "Display name"
+    old["employer_name"] = "Printed subsidiary"
+    winner = feed._dedupe([old.copy(), new.copy()])[0]
+    assert winner["source_variants"][0]["employer_name"] == "Printed subsidiary"
     other = dict(new, job_id="c")
     assert feed._dedupe([other, new])[0]["job_id"] == feed._dedupe([new, other])[0]["job_id"]

@@ -1189,6 +1189,7 @@ def _dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     def _variant_of(row: Dict[str, Any]) -> Dict[str, Any]:
         return {"job_id": row.get("job_id"), "source": row.get("source"),
+                "employer_name": row.get("employer_name_original") or row.get("employer_name") or row.get("company"),
                 "ats": row.get("ats"), "location": row.get("location"),
                 "url": row.get("url") or row.get("apply_link"),
                 "days_ago": row.get("days_ago")}
@@ -1207,6 +1208,10 @@ def _dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         # use the stable posting id to break ties between portal variants.
         if quality(new) != quality(prev):
             return quality(new) > quality(prev)
+        # Legacy display-only rows have no scoring evidence to synchronize.
+        # Preserve their first printed employer for display-name correction.
+        if not new.get("_requirements") and not prev.get("_requirements"):
+            return False
         return str(new.get("job_id") or "") < str(prev.get("job_id") or "")
 
     # Lazy, matching the rest of this module: the inventory service pulls in
