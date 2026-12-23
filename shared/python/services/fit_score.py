@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.19"
+FIT_SCORE_VERSION = "fit-v2.20"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,7 @@ FIT_SCORE_VERSION = "fit-v2.19"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -158,6 +158,8 @@ COMPONENT_MAX: Dict[str, int] = {
 # screening" and not confident enough to claim certainty about a person.
 CONSTRAINT_CAPS: Dict[str, int] = {
     "occupation_evidence": 49,
+    "specialty_depth": 79,
+    "title_skill": 64,
     "unrelated_role": 30,
     "license_missing": 40,
     "registration_unverified": 64,  # Below "good match" until confirmed.
@@ -510,9 +512,12 @@ SKILL_LEXICON: Dict[str, List[str]] = {
     "cryogenics": ["cryogenic", "cryogenics", "dilution refrigerator",
                    "cryostat", "superconducting circuit"],
     # --- compilers / systems ---------------------------------------------
-    "compilers": ["compiler", "compilers", "llvm", "code generation",
+    "compilers": ["compiler", "compilers", "llvm", "compiler code generation",
                   "transpiler", "intermediate representation"],
-    "distributed systems": ["distributed systems", "consensus", "raft protocol",
+    "ai agents": ["ai agents", "ai agent", "agentic ai", "agentic workflows", "agentic systems",
+                  "agent harness", "multi-agent systems", "multi-agent", "pydantic ai"],
+    "distributed systems": ["distributed systems", "distributed backend systems", "distributed applications",
+                            "consensus", "raft protocol",
                             "sharding", "replication"],
     # --- ml platform ------------------------------------------------------
     "mlops": ["mlops", "mlflow", "kubeflow", "sagemaker pipelines", "tensorboard", "llmops", "model serving", "feature store",
@@ -859,6 +864,8 @@ def find_skills(text: str) -> List[str]:
     if not text:
         return []
     blob = _norm(text)
+    if "distributed or" in blob:
+        blob = re.sub(r"\bdistributed or (?:high[- ]scale|scalable|large[- ]scale) ", "distributed ", blob)
     seen: Set[str] = set()
     out: List[str] = []
     for m in _SKILL_RE.finditer(blob):
@@ -2854,6 +2861,11 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
 
     duties = _TEAM_INTRO.sub("", jd_text)
     skill_blob = _norm(duties) if duties != jd_text else blob
+    # Collections can be product context. Preserve explicit AR asks.
+    if re.search(r"\b(?:software|full[ -]?stack|developer|technical staff|ai engineer|devops|site reliability)\b", title_blob):
+        skill_blob = re.sub(r"\b(?:collections|recruiting (?:team|partner)|interview or onboarding process)\b",
+                            " ", skill_blob)
+        skill_blob = re.sub(r"\breporting (?:and financial systems|requirements)\b", " ", skill_blob)
     required_region, preferred_region = _split_sections(skill_blob)
     pref_skills = find_skills(preferred_region)
     req_skills = [s for s in find_skills(title_blob + "\n" + required_region)
@@ -3205,7 +3217,6 @@ def build_resume_profile(resume: Dict[str, Any],
         "\n".join(str((e or {}).get("degree") or "") + " " + str((e or {}).get("institution") or "")
                   for e in (resume.get("education") or []) if isinstance(e, dict)),
     ])
-    full_norm = _norm(full)
     titles = [str((e or {}).get("title") or "") for e in (resume.get("experience") or [])
               if isinstance(e, dict)]
     families = {f for f in (classify_role(t) for t in titles) if f}
@@ -3236,7 +3247,7 @@ def build_resume_profile(resume: Dict[str, Any],
         "listed_skills": listed,
         "skills_only": not any(resume.get(k) for k in (
             "experience", "projects", "education", "certifications", "summary")),
-        "all_text": full_norm,
+        "all_text": _norm(full + "\n" + "\n".join(degrees)),
         "titles": [t for t in titles if t.strip()],
         "families": families,
         # Specialties the titles held and the degrees name. Read only inside
@@ -3617,7 +3628,9 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
     if tier == "unknown":
         detail = detail or "Role family could not be determined from either side."
     elif tier == "exact_specialty":
-        detail = f"Same specialty as your background: {align.get('matched')}."
+        detail = ("Your resume shows general software engineering work."
+                  if align.get("matched") == "general_software"
+                  else f"Same specialty as your background: {align.get('matched')}.")
     align = dict(align)
     align["overlap_tokens"] = sorted(overlap)[:6]
     align["effective_weight"] = round(weight, 3)
@@ -4583,17 +4596,48 @@ def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
     level = abbreviated_manager_level(job_title, reqs.get("job_level"))
     if level != reqs.get("job_level"):
         reqs = dict(reqs, job_level=level)
-    if "focus_area" not in reqs:
-        reqs = dict(reqs, focus_area=role_focus.identify(_norm(job_title)))
+    if not reqs.get("focus_area"):
+        # A null focus from an older reader is not evidence against a specialty.
+        # Recheck the title and available duties without fetching a body at request time.
+        duties = _split_sections(_norm(jd_text))[0] if jd_text else "\n".join(reqs.get("required_skills") or [])
+        focus = role_focus.identify(_norm(job_title), duties)
+        if focus:
+            reqs = dict(reqs, focus_area=focus)
     return dict(job=job, reqs=reqs, job_title=job_title, job_location=job_location,
                 years=years, preferred_only=preferred_only, job_tax=job_taxonomy(job, reqs, job_title))
+
+
+def _resolve_choices(skills, groups, prof):
+    """Count an explicit OR once, using the strongest evidence on one resume.
+
+    Never pool resumes, combine preferred with required, or change cached
+    lists. Overlapping groups are ambiguous so leave those skills alone.
+    """
+    if not groups or not skills:
+        return skills
+    applied = prof.get("experience_skills") or set()
+    listed = prof.get("listed_skills") or set()
+    choices = [group for group in groups if isinstance(group, list) and 2 <= len(group) <= 5
+               and all(isinstance(s, str) and s in skills for s in group)]
+    selected = {}
+    for group in choices:
+        if any(other is not group and set(group).intersection(other) for other in choices):
+            continue
+        best = max(group, key=lambda s: (s in applied, s in listed))
+        selected.update(dict.fromkeys(group))
+        selected[group[0]] = best if best in applied or best in listed else " or ".join(group)
+    return [selected.get(s, s) for s in skills if selected.get(s, s)]
 
 
 def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str, Any],
                     job_title: str, job_location: str, years: Dict[str, Any],
                     preferred_only: bool, job_tax: Dict[str, Any]) -> Dict[str, Any]:
-    required = reqs.get("required_skills") or []
-    preferred = reqs.get("preferred_skills") or []
+    jd = reqs.get("jd") or {}
+    groups = jd.get("skill_alternatives") if jd.get("v") == jd_profile.JD_PROFILE_VERSION else None
+    required = _resolve_choices(reqs.get("required_skills") or [], groups, prof)
+    preferred = _resolve_choices(reqs.get("preferred_skills") or [], groups, prof)
+    if groups:
+        reqs = dict(reqs, required_skills=required, preferred_skills=preferred)
 
     role_pts, role_detail, unrelated, alignment = _score_role(
         reqs, prof, job_title, job_tax)
@@ -4615,11 +4659,36 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
         reqs, prof, severe_gap, location_bad, unrelated)
     focus = role_focus.missing(reqs.get("focus_area"), prof.get("all_text") or "")
     if focus:
+        if alignment.get("tier") == "exact_specialty":
+            role_detail = "Your background matches the broader field."
+            role_pts = min(role_pts, COMPONENT_MAX["role_alignment"] * 0.7)
+            alignment = dict(alignment, tier="same_family", detail=role_detail,
+                             weight=0.7, effective_weight=0.7, matched=None)
         constraints.append({
             "type": "occupation_evidence", "status": "missing", "hard_requirement": False,
             "cap": CONSTRAINT_CAPS["occupation_evidence"],
             "detail": f"This role focuses on {focus}. Your resume shows too little evidence of that specialty.",
         })
+    elif reqs.get("focus_area") and len(_hard_skills(required)) >= 3 and req_cov < 2 / 3:
+        # A relevant project alone cannot establish strong fit when several
+        # of the role's requirements are absent or only listed as skills.
+        constraints.append({
+            "type": "specialty_depth", "status": "missing", "hard_requirement": False,
+            "cap": CONSTRAINT_CAPS["specialty_depth"],
+            "detail": "Your resume mentions this specialty but shows limited coverage of its requirements.",
+        })
+    # Require a platform named as part of the occupation, not just the
+    # organization or team after a comma (e.g. Software Engineer, AWS).
+    if not focus and req_missing:
+        platform = re.search(r"\b(azure|aws|gcp|kubernetes|terraform|salesforce) "
+                             r"(?:devops|cloud|data|platform|developer|architect|engineer)\b",
+                             job_title.lower().split(",")[0])
+        if platform and platform[1] in req_missing:
+            constraints.append({
+                "type": "title_skill", "status": "missing", "hard_requirement": False,
+                "cap": CONSTRAINT_CAPS["title_skill"],
+                "detail": f"The title emphasizes {platform[1]}, which is missing from this resume.",
+            })
     # A completed doctorate is a specific credential. An internship can be
     # seeking students still pursuing one. Missing education is inconclusive.
     education = (reqs.get("jd") or {}).get("education") or {}
@@ -4645,7 +4714,7 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
         })
     # A high experience or education score can dominate when the occupation
     # is unknown. Require several actual asks and evidence of both fields.
-    if (not focus and alignment.get("tier") == "unknown" and len(required) >= _MIN_COVERAGE_DENOM
+    if (not focus and alignment.get("tier") in ("unknown", "adjacent_family") and len(required) >= _MIN_COVERAGE_DENOM
             and reqs.get("requirements_source") not in ("none", "preferred_only")):
         family = effective_role_family(reqs, job_title)
         backgrounds = set(prof.get("families") or ())
@@ -4776,6 +4845,7 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
         "evidence": {
             "required_skills": required,
             "preferred_skills": preferred,
+            "missing_required": req_missing,
             "covered_required": req_covered,
             "covered_preferred": pref_covered,
             "required_coverage": round(req_cov, 3),

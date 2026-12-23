@@ -202,7 +202,8 @@ NORMALIZATION_VERSION = 4
 # v21: exclude years given in lieu of an education requirement.
 # v22: distinguish integration architecture, cloud networking and store occupations.
 # v23: specialist evidence, enrollment checks, abbreviated minimums and scope hints.
-EXTRACTOR_VERSION = 23
+# v24: occupation evidence, engineering context and lists of alternative skills.
+EXTRACTOR_VERSION = 24
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1

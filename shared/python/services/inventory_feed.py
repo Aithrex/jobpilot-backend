@@ -874,7 +874,9 @@ def _score_rows(rows: List[Dict[str, Any]], user_email: str,
             row["matched_resume"] = verdict["matched_resume"]
         row["match_score"] = verdict["match_score"]
         row["matched_skills"] = verdict.get("matched_skills") or []
-        row["missing_skills"] = (verdict.get("missing_top") or [])[:5]
+        # The card reports a count. Exclude optional qualifications.
+        row["missing_skills"] = (verdict.get("evidence") or {}).get(
+            "missing_required", verdict.get("missing_top") or [])
         row["fit"] = {
             "score_version": verdict.get("score_version"),
             "band": verdict.get("band"),

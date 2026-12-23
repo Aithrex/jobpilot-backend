@@ -7,6 +7,38 @@ import re
 
 # Label, title anchor, optional corroboration in duties, resume evidence.
 _RULES = {
+    # Require an occupation or a concrete task, not just an employer's industry.
+    "dotnet": (".NET development", r"(?:dotnet|(?<=\.)net|asp\.net) (?:developer|software engineer)", None,
+               r"(?<=\.)net|dotnet|c(?=#)|c sharp|blazor|entity framework"),
+    "azure_data": ("Azure data engineering", r"azure data engineer", None,
+                   r"azure|adf|databricks|synapse analytics|microsoft fabric"),
+    "vehicle": ("vehicle systems integration",
+                r"(?:vehicle|automotive) (?:systems? integration|controls?|calibration|powertrain)|powertrain engineer",
+                None, r"vehicle systems?|automotive|powertrain|can ?bus|canalyzer|autosar|simulink|ecu calibration"),
+    "semiconductor": ("semiconductor manufacturing",
+                      r"wafer (?:yield|fabrication|process\w*)|semiconductor (?:process|yield|failure analysis)|fab process engineer",
+                      None, r"wafer\w*|semiconductor\w*|photolithography|microfabrication|ic fabrication|chip yield"),
+    "speech": ("speech and audio AI",
+               r"(?:voice|audio|speech)[ -](?:ai|ml|recognition|synthesis|processing|models?)|speech[ -]to[ -]text",
+               None, r"speech[ -](?:to[ -]text|recognition|processing|synthesis|models?)|text[ -]to[ -]speech|"
+               r"(?:voice|audio)[ -](?:ai|agents?|assistants?|walkthroughs?|bots?|models?|processing|inference)|"
+               r"conversational ai|asr|tts|whisper|wav2vec|realtime voice"),
+    "robotics_work": ("robotics",
+                      r"robotics? (?:engineer|scientist|perception|control\w*)|(?:science|research|autonomy).*robotics",
+                      None, r"robotics?|ros2?|isaac sim|gazebo|mujoco|sensor fusion|motion planning|autonomous vehicles?"),
+    "equipment": ("industrial equipment and processes", r"applications? engineer",
+                  r"rotating equipment|mechanical seals|centrifugal pumps|chemical processing",
+                  r"rotating equipment|mechanical seals|pumps?|chemical process\w*|mechanical engineering|chemical engineering"),
+    "instrumentation": ("industrial controls", r"instrument(?:ation)? (?:and |& )?controls? engineer",
+                        None, r"instrumentation|plcs?|scada|industrial automation|control systems?|electrical engineering"),
+    "structural": ("structural design", r"structural (?:engineer|designer)", None,
+                   r"structural (?:analysis|engineering|design|engineer)|civil engineering|steel design|concrete design|etabs"),
+    "water": ("water resources", r"water resources (?:engineer|designer)|hydraulic modeler", None,
+              r"water resources|hydrolog\w*|hydraulic\w*|civil engineering|stormwater|hec-ras"),
+    "buildings": ("architectural design", r"architectural designer", None,
+                  r"architectural (?:design\w*|engineering)|architecture degree|(?:of|in) architecture|building design"),
+    "salesforce": ("Salesforce development", r"salesforce (?:apex|developer|engineer|technical lead)", None,
+                   r"salesforce|apex triggers?|lightning web components?|visualforce"),
     "robotics": ("robotics simulation", r"simulation.*robotics?|robotics?.*simulation",
                  None, r"robotics?|ros2?|isaac sim|gazebo|mujoco"),
     "compiler": ("compiler development", r"compiler", None,

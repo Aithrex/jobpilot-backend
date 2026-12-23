@@ -33,7 +33,7 @@ from services import jd_line_model, jd_skill_model
 from services.jd_skill_vocabulary import JD_SKILL_VOCABULARY
 
 # Bump when a reader changes what it returns. Stored blocks carry it as `v`.
-JD_PROFILE_VERSION = "jd-1.6.0"
+JD_PROFILE_VERSION = "jd-1.7.0"
 
 SPONSORSHIP_OFFERED = "offered"
 SPONSORSHIP_NOT_OFFERED = "not_offered"
@@ -804,28 +804,37 @@ def read_skill_alternatives(blob: str, find_skills: Callable[[str], List[str]]) 
 
     Only a tight list counts: every item must be a short phrase naming a hard
     skill, so "Excel or recruiting experience" and "ci/cd" make no group.
-    Reported beside the skill lists, not applied to them: `fit_score` still
-    counts each one as required until it is taught to read these.
+    The scorer resolves the alternatives separately for each resume.
     """
     from services import fit_score
 
     groups: List[List[str]] = []
     for sentence in _sentences(blob or ""):
+        # Alternative credentials do not make the underlying skills optional.
+        if re.search(r"\b(?:certifications?|certified|certificates?|licenses?)\b", sentence):
+            continue
         for m in _ALTERNATIVE_JOIN.finditer(sentence):
             right = re.split(r"[,;:.()]", sentence[m.end():], maxsplit=1)[0]
-            items = [" ".join(right.split()[:_MAX_ITEM_WORDS])]
-            pieces = re.split(r",\s*", sentence[:m.start()])
-            for position, piece in enumerate(reversed(pieces)):
-                words = piece.split()
-                if position and len(words) > _MAX_ITEM_WORDS:
+            # An Oxford comma used to produce an empty item and abort
+            # the entire list. "or similar" adds no extra skill.
+            pieces = re.split(r",\s*", sentence[:m.start()].rstrip(", "))
+            named = []
+            for piece in reversed(pieces):
+                tail = re.split(r"\b(?:and|with|including|such as|in)\b|[:()]", piece)[-1].strip()
+                skills = (["go"] if tail == "go" and "go" in find_skills(sentence)
+                          else find_skills(" ".join(tail.split()[-_MAX_ITEM_WORDS:])))
+                if len(skills) != 1:
                     break
-                candidate = " ".join(words[-_MAX_ITEM_WORDS:])
-                if not find_skills(candidate):
+                named.insert(0, skills[0])
+                if tail != piece.strip() or len(tail.split()) > _MAX_ITEM_WORDS:
                     break
-                items.insert(0, candidate)
-            named = [(find_skills(item) or [""])[-1 if i < len(items) - 1 else 0]
-                     for i, item in enumerate(items)]
-            named = list(dict.fromkeys(n for n in named if n))
+            rhs = re.split(r"\band\b", right)[0].strip()
+            options = find_skills(" ".join(rhs.split()[:_MAX_ITEM_WORDS]))
+            if len(options) == 1:
+                named.append(options[0])
+            elif not re.match(r"^(?:similar|equivalent|comparable)\b", rhs):
+                continue
+            named = list(dict.fromkeys(named))
             if 2 <= len(named) <= 5 and len(fit_score._hard_skills(named)) == len(named) \
                     and named not in groups:
                 groups.append(named)

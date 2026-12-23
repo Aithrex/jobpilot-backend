@@ -381,6 +381,9 @@ def _refresh_evidence(db, now, deadline):
     # Undated postings are eligible by first sighting, never a made-up date.
     priority = r"\b(?:developer l\d|document control|barista|software engineer,? back[ -]?end)\b"
     batches = [
+        {"title_raw": {"$regex": r"\b(?:site reliability engineer|applications? engineer|"
+                                  r"member of (?:the )?technical staff|full[ -]stack developer|"
+                                  r"software engineer,? commerce|wafer yield|voice ai)\b", "$options": "i"}},
         {**missing, "posted_at": None, "first_seen_at": query["posted_at"], "cost_class": "free",
          "title_raw": {"$regex": r"engineer|developer|specialist|analyst", "$options": "i"}},
         {**missing, "title_raw": {"$regex": priority, "$options": "i"}},
