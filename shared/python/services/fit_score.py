@@ -2432,6 +2432,11 @@ def _split_sections(blob: str) -> Tuple[str, str]:
     # explicit colon-delimited headings, never a stray 'preferred' in prose.
     if ":" in blob:
         blob = _INLINE_HEADING.sub(r"\n\1:\n", blob)
+    # A new mandatory sentence can follow a preferred list in flattened text.
+    # Do not switch for negated phrases or the middle of an ordinary sentence.
+    if "must" in blob and _PREFERRED_HEAD.search(blob):
+        blob = re.sub(r"(?m)(?:^|(?<=[.!?])\s+)(?=(?:candidates? )?must (?:also )?(?:have|know|hold|be proficient in)\b)",
+                      "\nrequired:\n", blob)
     for line in blob.split("\n"):
         stripped = line.strip()
         if not stripped:

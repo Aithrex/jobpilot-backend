@@ -173,3 +173,9 @@ def test_at_least_one_without_or_and_following_bullet():
     v = fit.score({}, {"title": "System Development Engineer", "requirements": req}, profile)
     assert "c++" not in v["missing_top"]
     assert "go" not in v["missing_top"]
+
+
+def test_mandatory_sentence_after_preferences():
+    req = fit.extract_requirements("Python. Preferred: SQL. Must also have PostgreSQL and Java.", "Developer")
+    assert {"python", "postgresql", "java"} <= set(req["required_skills"])
+    assert req["preferred_skills"] == ["sql"]
