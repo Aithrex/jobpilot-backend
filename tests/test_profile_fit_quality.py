@@ -131,3 +131,45 @@ def test_title_technology_gap_does_not_read_as_good_match():
                   fit._profile_from_skills(["Kubernetes", "Terraform"], ["DevOps Engineer"], 5))
     assert any(c["type"] == "title_skill" for c in v["hard_constraints"])
     assert v["score"] < 65
+
+def test_flattened_requirements_do_not_turn_preferred_items_into_gaps():
+    req = fit.extract_requirements("QualificationsRequired: Python and SQL Preferred: Docker and Kafka. "
+                                   "Required: Kubernetes", "Developer")
+    assert set(req["required_skills"]) == {"python", "sql", "kubernetes"}
+    assert set(req["preferred_skills"]) == {"docker", "kafka"}
+
+
+def test_legal_notice_is_not_a_skill_list():
+    req = fit.extract_requirements("Build Python APIs. SQL.\n\nAcme is an equal opportunity employer.\n"
+                                   "Applicants: ensure exceptional customer service and compliance. "
+                                   "Ask your Recruiting Partner for help with onboarding.", "Developer")
+    assert set(req["required_skills"]) == {"python", "sql"}
+
+
+def test_long_programming_language_choice_survives_inventory():
+    req = fit.extract_requirements("Experience programming in Python, Ruby, Go, Swift, Java, C++ or similar language. "
+                                   "AWS and SQL.", "Software Engineer")
+    req["jd"] = inv._safe_jd_block(req["jd"])
+    profile = fit._profile_from_skills(["Java", "AWS", "SQL"], ["Software Engineer"])
+    v = fit.score({}, {"title": "Software Engineer", "requirements": req}, profile)
+    assert set(v["evidence"]["required_skills"]) == {"java", "aws", "sql"}
+    assert not v["missing_top"]
+
+
+def test_choice_does_not_cancel_an_independent_requirement():
+    req = fit.extract_requirements("Required: Azure administration. Choose AWS or Azure for a side project.",
+                                   "DevOps Engineer")
+    v = fit.score({}, {"title": "DevOps Engineer", "requirements": req},
+                  fit._profile_from_skills(["AWS"], ["DevOps Engineer"]))
+    assert "azure" in v["missing_top"]
+
+
+def test_at_least_one_without_or_and_following_bullet():
+    req = fit.extract_requirements(
+        "Experience programming with at least one modern language such as C++, C#, Java, Python, "
+        "Golang, PowerShell, Ruby - Experience with PowerShell (preferred), Python, Ruby, or Java",
+        "System Development Engineer")
+    profile = fit._profile_from_skills(["Java"], ["Software Engineer"])
+    v = fit.score({}, {"title": "System Development Engineer", "requirements": req}, profile)
+    assert "c++" not in v["missing_top"]
+    assert "go" not in v["missing_top"]

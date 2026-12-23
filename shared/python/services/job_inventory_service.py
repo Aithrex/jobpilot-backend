@@ -203,7 +203,8 @@ NORMALIZATION_VERSION = 4
 # v22: distinguish integration architecture, cloud networking and store occupations.
 # v23: specialist evidence, enrollment checks, abbreviated minimums and scope hints.
 # v24: occupation evidence, engineering context and lists of alternative skills.
-EXTRACTOR_VERSION = 24
+# v25: flattened qualification headings, legal footers and longer skill choices.
+EXTRACTOR_VERSION = 25
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -477,7 +478,7 @@ def _safe_jd_block(block: Any) -> Dict[str, Any]:
         "certifications": _safe_skills(jd.get("certifications"), limit=10),
         "additional_skills": _safe_skills(jd.get("additional_skills"), limit=20),
         "employment_type": _safe_family(jd.get("employment_type"), 20),
-        "skill_alternatives": [_safe_skills(g, limit=5)
+        "skill_alternatives": [_safe_skills(g, limit=10)
                                for g in (groups if isinstance(groups, list) else [])[:8]],
         # Read since v15 but never STORED until v17: this allowlist rebuilt the
         # block without it, so not one of 39,229 board cards (2026-11-17) ever

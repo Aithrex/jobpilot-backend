@@ -384,6 +384,8 @@ def _refresh_evidence(db, now, deadline):
         {"title_raw": {"$regex": r"\b(?:site reliability engineer|applications? engineer|"
                                   r"member of (?:the )?technical staff|full[ -]stack developer|"
                                   r"software engineer,? commerce|wafer yield|voice ai)\b", "$options": "i"}},
+        {"title_raw": {"$regex": r"\b(?:devops|data engineer|software development engineer|"
+                                  r"system development engineer|software engineer$)\b", "$options": "i"}},
         {**missing, "posted_at": None, "first_seen_at": query["posted_at"], "cost_class": "free",
          "title_raw": {"$regex": r"engineer|developer|specialist|analyst", "$options": "i"}},
         {**missing, "title_raw": {"$regex": priority, "$options": "i"}},
