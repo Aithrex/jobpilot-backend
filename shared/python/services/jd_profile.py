@@ -809,9 +809,29 @@ def read_skill_alternatives(blob: str, find_skills: Callable[[str], List[str]]) 
     from services import fit_score
 
     groups: List[List[str]] = []
-    for sentence in _sentences(blob or ""):
+    sentences = _sentences(re.sub(r" - (?=experience (?:in|with) )", "\n", blob or ""))
+
+    def add_choice(named, sentence):
+        if not 2 <= len(named) <= 10 or len(fit_score._hard_skills(named)) != len(named):
+            return
+        # A separate mandatory clause takes precedence over a choice.
+        for other in sentences:
+            if (other != sentence and not _ALTERNATIVE_JOIN.search(other)
+                    and re.search(r"\b(?:required:|must (?:know|have|use)|proficien(?:t|cy) in)", other)
+                    and set(find_skills(other)).intersection(named)):
+                return
+        if named not in groups:
+            groups.append(named)
+
+    for sentence in sentences:
         # Alternative credentials do not make the underlying skills optional.
         if re.search(r"\b(?:certifications?|certified|certificates?|licenses?)\b", sentence):
+            continue
+        # An explicit "at least one" list needs no final conjunction.
+        intro = re.search(r"\bat least one (?:modern |programming |major )*(?:language|cloud provider)s?"
+                          r"(?: such as|:)", sentence)
+        if intro and not re.search(r"\band\b", sentence[intro.end():]):
+            add_choice(find_skills(sentence[intro.end():]), sentence)
             continue
         for m in _ALTERNATIVE_JOIN.finditer(sentence):
             right = re.split(r"[,;:.()]", sentence[m.end():], maxsplit=1)[0]
@@ -834,11 +854,9 @@ def read_skill_alternatives(blob: str, find_skills: Callable[[str], List[str]]) 
                 named.append(options[0])
             elif not re.match(r"^(?:similar|equivalent|comparable)\b", rhs):
                 continue
-            named = list(dict.fromkeys(named))
-            if 2 <= len(named) <= 5 and len(fit_score._hard_skills(named)) == len(named) \
-                    and named not in groups:
-                groups.append(named)
-    return groups[:8]
+            add_choice(list(dict.fromkeys(named)), sentence)
+    # Keep a complete explicit choice instead of counting its subset again.
+    return [g for g in groups if not any(set(g) < set(other) for other in groups)][:8]
 
 
 # ---------------------------------------------------------------------------

@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.20"
+FIT_SCORE_VERSION = "fit-v2.21"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,7 @@ FIT_SCORE_VERSION = "fit-v2.20"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -2415,7 +2415,7 @@ _STATE_RE = re.compile(r"(?<![A-Za-z])(a[klrz]|c[aot]|de|fl|ga|hi|i[adln]|k[sy]|
 
 _INLINE_HEADING = re.compile(
     r"\b((?:basic|minimum|required|preferred|desired) (?:qualifications|skills(?: and experience)?)"
-    r"|nice to have|additional requirements|itar requirements|responsibilities)\s*:")
+    r"|nice to have|additional requirements|itar requirements|responsibilities|preferred|required)\s*:")
 
 
 def _split_sections(blob: str) -> Tuple[str, str]:
@@ -2432,6 +2432,11 @@ def _split_sections(blob: str) -> Tuple[str, str]:
     # explicit colon-delimited headings, never a stray 'preferred' in prose.
     if ":" in blob:
         blob = _INLINE_HEADING.sub(r"\n\1:\n", blob)
+    # A new mandatory sentence can follow a preferred list in flattened text.
+    # Do not switch for negated phrases or the middle of an ordinary sentence.
+    if "must" in blob and _PREFERRED_HEAD.search(blob):
+        blob = re.sub(r"(?m)(?:^|(?<=[.!?])\s+)(?=(?:candidates? )?must (?:also )?(?:have|know|hold|be proficient in)\b)",
+                      "\nrequired:\n", blob)
     for line in blob.split("\n"):
         stripped = line.strip()
         if not stripped:
@@ -2449,7 +2454,7 @@ def _split_sections(blob: str) -> Tuple[str, str]:
                 mode = "preferred"
             preferred.append(stripped)
             continue
-        if _REQUIRED_HEAD.search(head) and is_head:
+        if (head == "required:" or _REQUIRED_HEAD.search(head)) and is_head:
             mode = "required"
         (preferred if mode == "preferred" else required).append(stripped)
     return "\n".join(required), "\n".join(preferred)
@@ -2861,6 +2866,14 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
 
     duties = _TEAM_INTRO.sub("", jd_text)
     skill_blob = _norm(duties) if duties != jd_text else blob
+    # Flattened ATS exports concatenate adjacent section headings. Keep
+    # legal notices out of skill extraction without discarding authorization
+    # checks or qualifications that follow a notice.
+    skill_blob = re.sub(r"\bqualifications(?=required:|preferred:)", "qualifications\n", skill_blob)
+    skill_blob = re.sub(
+        r"(?ms)^[^\n]{0,90}\bis an equal opportunity employer\b.*?"
+        r"(?=^\s*(?:basic |minimum |preferred |required )?(?:qualifications|requirements|responsibilities)\b|\Z)",
+        "", skill_blob)
     # Collections can be product context. Preserve explicit AR asks.
     if re.search(r"\b(?:software|full[ -]?stack|developer|technical staff|ai engineer|devops|site reliability)\b", title_blob):
         skill_blob = re.sub(r"\b(?:collections|recruiting (?:team|partner)|interview or onboarding process)\b",
@@ -4617,7 +4630,7 @@ def _resolve_choices(skills, groups, prof):
         return skills
     applied = prof.get("experience_skills") or set()
     listed = prof.get("listed_skills") or set()
-    choices = [group for group in groups if isinstance(group, list) and 2 <= len(group) <= 5
+    choices = [group for group in groups if isinstance(group, list) and 2 <= len(group) <= 10
                and all(isinstance(s, str) and s in skills for s in group)]
     selected = {}
     for group in choices:
