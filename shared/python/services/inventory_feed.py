@@ -330,6 +330,11 @@ def _neighbor_titles(families: Iterable[str]) -> str:
         patterns.append(fit_score.INTEGRATION_ARCHITECT.pattern)
         patterns.extend(pattern.pattern for pattern in fit_score.SPECIALIST_TITLES.values())
         patterns.append(
+            r"(?:cloud (?:support|platform security|security)|data infra|python|java|"
+            r"forward deployed|application security|infrastructure security) engineer|"
+            r"(?:java|python) (?:etrading|platform|backend|application) developer|"
+            r"engineer\s*[-,:]\s*(?:java|python) platform|(?:junior|associate) developer")
+        patterns.append(
             r"(?:cloud|devops|devsecops|platform|site reliability|sre|data|ml|ai|"
             r"machine learning|automation|infrastructure|software|back[ -]?end|full[ -]?stack)"
             r"(?:[ /&-]+(?:network|platform|infrastructure|experience|automation|ai|ml|data|software|"
@@ -367,7 +372,7 @@ def _apply_experience_view(row: Dict[str, Any], view: Dict[str, Any]) -> None:
 
 
 def _personal_candidates(titles: List[str], families: List[str], user_email: str,
-                         **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                         *, profiles=(), **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Read the user's level independently of the newest all-level window.
 
     A posted_before cursor loses ties (entire days at some employers).
@@ -407,6 +412,30 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     neighbors = _neighbor_titles(families)
     if neighbors:
         targets.extend(read(exclude_families=families, title_pattern=neighbors, limit=limit))
+    # Keep a separate bounded budget for nonstandard titles in adjacent
+    # fields. Require both the specialty and the applied skills on ONE CV.
+    from services import fit_score
+    evidence = []
+    for entry in profiles:
+        prof = entry.get("profile") or {}
+        specs = set((prof.get("tech") or {}).get("role_specialties") or ()) - {"general_software"}
+        skills = set(fit_score._hard_skills(prof.get("experience_skills") or ()))
+        if specs and len(skills) >= 3:
+            evidence.append((specs, skills))
+    if evidence:
+        adjacent = read(exclude_families=families, limit=TITLE_SLICE,
+                        role_specialties=sorted(set.union(*(s for s, _ in evidence))),
+                        title_pattern=r"\b(?:cloud|data|database|applications?|devsecops|devops|"
+                                      r"back[ -]?end|front[ -]?end|full[ -]?stack|software|site reliability|"
+                                      r"kubernetes|container|distributed systems|platform|analytics|"
+                                      r"information security|cybersecurity|java|python|mlops|business intelligence)"
+                                      r"\b.{0,48}\b(?:engineer(?:ing)?|architect|developer|programmer|"
+                                      r"specialist|administrator|analyst|scientist|technologist)\b")
+        for doc in adjacent:
+            req = (doc.get("requirements") or {}).get("required_skills") or []
+            spec = (doc.get("tech") or {}).get("role_specialties") or []
+            if any(s.intersection(spec) and len(k.intersection(req)) >= 3 for s, k in evidence):
+                targets.append(doc)
     return own, targets
 
 
@@ -1169,10 +1198,16 @@ def _dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         prev_direct = prev.get("board_kind") != "marketplace"
         if new_direct != prev_direct:
             return new_direct
-        na, pa = new.get("days_ago"), prev.get("days_ago")
-        if na is None:
-            return False
-        return pa is None or na < pa
+        def quality(row):
+            req = row.get("_requirements") or {}
+            return (row.get("score_basis") != "title_only",
+                    req.get("extractor_version") or 0,
+                    -row["days_ago"] if row.get("days_ago") is not None else float("-inf"))
+        # Mongo order can vary between snapshots. Keep one whole row and
+        # use the stable posting id to break ties between portal variants.
+        if quality(new) != quality(prev):
+            return quality(new) > quality(prev)
+        return str(new.get("job_id") or "") < str(prev.get("job_id") or "")
 
     # Lazy, matching the rest of this module: the inventory service pulls in
     # pymongo and the feed is imported on paths that never touch Mongo.
@@ -1331,7 +1366,8 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                      work_mode="remote" if remote_only else None)
     personalized = bool(all_geos and user_email and profile and families)
     if personalized:
-        own, targets = _personal_candidates(titles, families, user_email, **retrieval)
+        own, targets = _personal_candidates(titles, families, user_email,
+                                            profiles=profile.get("_profiles") or (), **retrieval)
     else:
         own = _own_level_slice(window, user_email, role_families=families or None, **retrieval)
         targets = _title_slice(window, titles, families, user_email, **retrieval)

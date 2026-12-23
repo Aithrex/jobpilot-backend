@@ -204,7 +204,8 @@ NORMALIZATION_VERSION = 4
 # v23: specialist evidence, enrollment checks, abbreviated minimums and scope hints.
 # v24: occupation evidence, engineering context and lists of alternative skills.
 # v25: flattened qualification headings, legal footers and longer skill choices.
-EXTRACTOR_VERSION = 25
+# v26: clinical triage, engineering duties and degree/experience alternatives.
+EXTRACTOR_VERSION = 26
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -466,6 +467,7 @@ def _safe_jd_block(block: Any) -> Dict[str, Any]:
         "authorization": {"requirement": _safe_family(authorization.get("requirement"), 40)},
         "education": {
             "min_level": int(education.get("min_level") or 0),
+            **({"masters_waives_years": True} if education.get("masters_waives_years") is True else {}),
             "preferred_level": int(education.get("preferred_level") or 0),
             "fields": _safe_skills(education.get("fields"), limit=6),
             "equivalent_experience_accepted":
@@ -2797,6 +2799,7 @@ def find_active_fresh(
     limit: int = 60,
     include_undated: bool = False,
     title_pattern: Optional[str] = None,
+    role_specialties: Optional[Iterable[str]] = None,
     exclude_families: Optional[Iterable[str]] = None,
     senior_years_limit: Optional[int] = None,
     now: Optional[datetime] = None,
@@ -2946,6 +2949,11 @@ def find_active_fresh(
     tens = [t for t in (_safe_key(t, 120) for t in (tenants or [])) if t]
     if tens:
         query["tenant"] = {"$in": tens} if len(tens) > 1 else tens[0]
+    if role_specialties:
+        specialties = [s for s in map(_safe_family, role_specialties) if s]
+        if not specialties:
+            return []
+        query["tech.role_specialties"] = {"$in": specialties[:40]}
     if isinstance(title_pattern, str) and title_pattern:
         query["title_raw"] = {"$regex": title_pattern[:8000], "$options": "i"}
 
