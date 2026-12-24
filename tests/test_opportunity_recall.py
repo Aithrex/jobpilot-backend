@@ -76,3 +76,26 @@ def test_cross_family_retrieval_and_independent_audit(monkeypatch):
     assert recall.audit(email, "workday", [])["direct_absent"] >= 1
     audit = recall.audit(email, "workday", [{"source_variants": [{"job_id": "supplement-workday"}]}])
     assert audit["direct_absent"] == 0
+
+
+def test_high_volume_manager_titles_do_not_starve_older_duties(monkeypatch):
+    import time
+    from datetime import datetime, timedelta, timezone
+    import mongomock
+    from services import board_snapshot as bs, job_ingest_worker as worker, job_inventory_service as inv
+    db = mongomock.MongoClient().db
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(worker, "REREAD_PER_SHARD", 2)
+    for i, title in enumerate(["Assistant Manager (0123)", "Assistant Manager (0456)",
+                               "Product Engineer", "Security Specialist, Infrastructure"]):
+        db.job_postings.insert_one(dict(
+            source_job_id=str(i), title_raw=title, source="career-pages", status="active",
+            role_family="security" if i == 3 else "other", body_state="full", cost_class="free",
+            first_seen_at=now - timedelta(days=23), locations=[{"country_code": "US"}],
+            posted_at=None if i == 3 else now - timedelta(days=i + 1),
+            requirements={"extractor_version": inv.EXTRACTOR_VERSION - 1}))
+    seen = []
+    monkeypatch.setattr(worker, "_reread_stored", lambda src, rows, **kw: seen.extend(
+        d["source_job_id"] for d, title in rows))
+    bs._refresh_evidence(db, now, time.monotonic() + 5)
+    assert set(seen) == {"2", "3"}

@@ -12,7 +12,7 @@ BI = "data_analysis"
 FAMILIES = {SOFTWARE, ML, OPS, DATA, BI, "security"}
 # Prioritize ambiguous titles for scheduled re-reading. Retrieval does not depend on this list.
 PRIORITY = (r"\b(?:product engineer|engineer,? product|data scientist|security specialist|"
-            r"aiml resident|graduate program(?:me)?|assistant manager|perception engineer|"
+            r"aiml resident|graduate program(?:me)?|lead assistant manager|perception engineer|database engineer|"
             r"technical staff|analytics engineer|inference engineer|applied ai|machine learning)\b")
 WEB = {"rest api", "microservices", "fastapi", "django", "flask", "spring boot",
        "express.js", "node.js", "graphql", "grpc"}

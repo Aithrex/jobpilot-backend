@@ -359,6 +359,24 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
     return report
 
 
+_DUTY_INDEX_READY = False
+
+
+def _ensure_duty_index(db):
+    """Small partial index, built by the scheduled worker outside user requests."""
+    global _DUTY_INDEX_READY
+    if _DUTY_INDEX_READY:
+        return
+    try:
+        db.job_postings.create_index(
+            [("requirements.duty_families", 1), ("source", 1), ("posted_at", -1)],
+            name="active_duty_source_date",
+            partialFilterExpression={"status": "active", "requirements.duty_families": {"$exists": True}})
+        _DUTY_INDEX_READY = True
+    except Exception as exc:
+        logger.warning("board duty index unavailable: %s", type(exc).__name__)
+
+
 def _refresh_evidence(db, now, deadline):
     """Prioritize recent affected cards during a reader upgrade.
 
@@ -421,13 +439,18 @@ def _refresh_evidence(db, now, deadline):
     # chance before a high-volume recent family fills every slot.
     batches = [
         {"posted_at": None, "first_seen_at": month["posted_at"],
-         "title_raw": {"$regex": opportunity_recall.PRIORITY, "$options": "i"}},
+         "role_family": {"$in": ["security", "data_engineering"]},
+         "title_raw": {"$regex": r"\b(?:security specialist|database engineer)\b", "$options": "i"}},
+        # Limit ambiguous management titles to avoid flooding the refresh queue.
         {**month, "role_family": {"$in": ["hardware_engineering", "other", "hospitality"]},
          "title_raw": {"$regex": r"\b(?:product engineer|engineer,? product|aiml resident|"
                                   r"graduate program(?:me)?.{0,35}(?:data|ai)|perception engineer|"
-                                  r"assistant manager|technical staff.{0,12}ai/ml)\b", "$options": "i"}},
+                                  r"lead assistant manager|technical staff.{0,12}ai/ml)\b", "$options": "i"}},
         {**month, "role_family": "data_science",
-         "title_raw": {"$regex": r"\bdata scientist.{0,15}\bai\b", "$options": "i"}},
+         "title_raw": {"$regex": r"\b(?:data scientist.{0,15}\bai|applied ai ml)\b", "$options": "i"}},
+        {**month, "role_family": "data_science", "seniority": {"$in": ["entry", "unknown"]},
+         "requirements.required_skills": {"$in": ["scikit-learn", "tensorflow", "pytorch"]},
+         "title_raw": {"$regex": r"\b(?:data scientist|machine learning research engineer)\b", "$options": "i"}},
     ]
     batches += [{**month, "job_id": {"$in": list(ids)[:1500]}}
                for ids in (urgent, thin_rows, related) if ids]
@@ -455,7 +478,12 @@ def _refresh_evidence(db, now, deadline):
             break
         by_seen = "first_seen_at" in match
         try:
+            if "role_family" in match and "cost_class" not in match:
+                # Keep earlier inventory without a cost tag eligible.
+                match = dict(match, cost_class={"$in": [*inv.COST_CLASSES, None]})
             rows = db.job_postings.find({**query, **match}, fields, max_time_ms=3500)
+            if "role_family" in match and not by_seen:
+                rows = rows.hint("active_role_cost_posted_at")
             if "job_id" not in match:
                 rows = rows.sort("first_seen_at" if by_seen else "posted_at", -1)
             for doc in rows.limit(20 if by_seen else cap):
@@ -471,8 +499,12 @@ def _refresh_evidence(db, now, deadline):
             if chosen:
                 break
     counts = Counter()
-    for source, batch in pending.items():
-        worker._reread_stored(source, batch, deadline=deadline, stop=None, counts=counts, now=now)
+    # Share the time budget across sources even when a large source is first.
+    for offset in range(0, max(map(len, pending.values()), default=0), 20):
+        for source, batch in pending.items():
+            if offset < len(batch):
+                worker._reread_stored(source, batch[offset:offset + 20], deadline=deadline,
+                                      stop=None, counts=counts, now=now)
     if pending:
         logger.info("board evidence refresh: %s", dict(counts))
 
@@ -499,6 +531,7 @@ def refresh_due(*, budget_seconds: float = 540.0,
         if _is_due(req["_id"], sig, int(params.get("tz_offset_minutes") or 0), now, db):
             due.append({"email": req["_id"], "params": params, "sig": sig})
     if due and budget_seconds >= 60:
+        _ensure_duty_index(db)
         try:
             _refresh_evidence(db, now, started + min(30, budget_seconds / 10))
         except Exception as exc:

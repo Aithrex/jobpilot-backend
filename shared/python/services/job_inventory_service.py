@@ -449,7 +449,9 @@ def _secondary_fields(payload):
                          ("mandatory_checks", recall.CHECKS)):
         values = payload.get(key)
         if isinstance(values, list):
-            out[key] = sorted({v for v in values[:24] if isinstance(v, str) and v in allowed})
+            clean = sorted({v for v in values[:24] if isinstance(v, str) and v in allowed})
+            if clean:
+                out[key] = clean
     return out
 
 
@@ -2968,14 +2970,17 @@ def find_active_fresh(
             return []
         query["tech.role_specialties"] = {"$in": specialties[:40]}
     if duty_families:
-        query["requirements.duty_families"] = {"$in": [_safe_family(f) for f in duty_families][:20]}
+        query["requirements.duty_families"] = {
+            "$exists": True, "$in": [_safe_family(f) for f in duty_families][:20]}
     if isinstance(title_pattern, str) and title_pattern:
         query["title_raw"] = {"$regex": title_pattern[:8000], "$options": "i"}
 
     proj = projection or _CARD_PROJECTION
     lim = max(1, int(limit))
+    # Bound supplemental reads even during the first scheduled index build.
+    options = {"max_time_ms": 3500} if duty_families else {}
     dated = list(
-        _postings().find(query, proj).sort("posted_at", -1).limit(lim)
+        _postings().find(query, proj, **options).sort("posted_at", -1).limit(lim)
     )
     if not include_undated:
         return dated
@@ -2989,7 +2994,7 @@ def find_active_fresh(
     undated_query["posted_at_confidence"] = CONFIDENCE_UNKNOWN
     undated_query["first_seen_at"] = {"$gte": cutoff}
     undated = list(
-        _postings().find(undated_query, proj)
+        _postings().find(undated_query, proj, **options)
         .sort("first_seen_at", -1)
         .limit(max(1, lim // 5))
     )
