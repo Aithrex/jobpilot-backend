@@ -359,6 +359,7 @@ def _refresh_evidence(db, now, deadline):
     stored-body path and content-hash guard. Never fetch during a user request.
     """
     from collections import Counter, defaultdict
+    from pymongo.errors import ExecutionTimeout
     from services import job_ingest_worker as worker, job_inventory_service as inv
 
     cap = min(300, worker.REREAD_PER_SHARD)
@@ -380,18 +381,40 @@ def _refresh_evidence(db, now, deadline):
     missing = {"seniority": {"$in": ["unknown", None, ""]}}
     # Undated postings are eligible by first sighting, never a made-up date.
     priority = r"\b(?:developer l\d|document control|barista|software engineer,? back[ -]?end)\b"
-    # A technical triage misread can suppress a complete job anywhere in
-    # the visible month. Reuse the bounded, content-guarded worker queue.
-    batches = [
-        {"posted_at": {"$gte": now - timedelta(days=30)},
-         "title_raw": {"$regex": r"\b(?:engineer|developer|administrator|technician)\b", "$options": "i"},
-         "requirements.required_skills": "patient assessment"},
-        {"posted_at": {"$gte": now - timedelta(days=30)},
-         "title_raw": {"$regex": r"\b(?:software engineer,? ptt|software solutions engineer|"
-                                 r"forward deployed engineer|cloud support engineer)\b", "$options": "i"}},
-        {"posted_at": {"$gte": now - timedelta(days=30)},
-         "title_raw": {"$regex": r"\bsoftware engineer$", "$options": "i"},
-         "requirements.required_skills": {"$size": 2}},
+    # Use the indexed posting ids from recently built boards for older jobs.
+    # A month-wide regex and array scan can exhaust the entire reread budget.
+    import re
+    affected = re.compile(r"\b(?:software|solutions?|forward deployed|cloud support|"
+                          r"systems?|infrastructure|triage) engineer\b", re.I)
+    urgent, thin_rows, related = {}, {}, {}
+    projection = {"result.jobs." + key: 1 for key in
+                  ("job_id", "title", "fit.hard_constraints.type", "fit.hard_constraints.status")}
+    try:
+        snapshots = db[SNAPSHOTS].find(
+            {"source": {"$in": ["workday", "careers"]}, "built_at": {"$gte": now - timedelta(days=1)}},
+            projection, max_time_ms=3500).limit(32)
+        for snap in snapshots:
+            for row in (snap.get("result") or {}).get("jobs") or []:
+                jid = row.get("job_id")
+                if not isinstance(jid, str) or not affected.search(row.get("title") or ""):
+                    continue
+                gaps = (row.get("fit") or {}).get("hard_constraints") or []
+                thin = any(c.get("type") == "job_evidence" and c.get("status") == "missing"
+                           for c in gaps if isinstance(c, dict))
+                if thin or re.search(r"\b(?:forward deployed|solutions?|triage) engineer\b", row["title"], re.I):
+                    (urgent if "software" in row["title"].lower() else thin_rows)[jid] = None
+                else:
+                    related[jid] = None
+    except ExecutionTimeout:
+        logger.info("board refresh using available candidate ids after snapshot timeout")
+
+    month = {"posted_at": {"$gte": now - timedelta(days=30)}}
+    batches = [{**month, "job_id": {"$in": list(ids)[:1500]}}
+               for ids in (urgent, thin_rows, related) if ids]
+    batches += [
+        {**month, "requirements.required_skills": "patient assessment",
+         "role_family": {"$in": ["software_engineering", "devops", "other"]},
+         "title_raw": {"$regex": r"\b(?:engineer|developer|administrator|technician)\b", "$options": "i"}},
         {"title_raw": {"$regex": r"\b(?:site reliability engineer|applications? engineer|"
                                   r"member of (?:the )?technical staff|full[ -]stack developer|"
                                   r"software engineer,? commerce|wafer yield|voice ai)\b", "$options": "i"}},
@@ -409,14 +432,22 @@ def _refresh_evidence(db, now, deadline):
     for match in batches:
         if len(chosen) >= cap or time.monotonic() >= deadline:
             break
-        rows = db.job_postings.find({**query, **match}, fields, max_time_ms=3500)
         by_seen = "first_seen_at" in match
-        for doc in rows.sort("first_seen_at" if by_seen else "posted_at", -1).limit(20 if by_seen else cap):
-            if doc["_id"] in chosen or doc.get("source") not in worker.SOURCES:
-                continue
-            pending[doc["source"]].append((doc, doc.get("title_raw") or ""))
-            chosen.add(doc["_id"])
-            if len(chosen) >= cap:
+        try:
+            rows = db.job_postings.find({**query, **match}, fields, max_time_ms=3500)
+            if "job_id" not in match:
+                rows = rows.sort("first_seen_at" if by_seen else "posted_at", -1)
+            for doc in rows.limit(20 if by_seen else cap):
+                if doc["_id"] in chosen or doc.get("source") not in worker.SOURCES:
+                    continue
+                pending[doc["source"]].append((doc, doc.get("title_raw") or ""))
+                chosen.add(doc["_id"])
+                if len(chosen) >= cap:
+                    break
+        except ExecutionTimeout:
+            # Keep work already selected and leave time for the worker to parse it.
+            logger.info("board evidence query timed out, retaining %d selected rows", len(chosen))
+            if chosen:
                 break
     counts = Counter()
     for source, batch in pending.items():

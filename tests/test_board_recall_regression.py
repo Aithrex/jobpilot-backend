@@ -48,7 +48,7 @@ def test_prioritize_stale_triage_in_the_monthly_window(monkeypatch):
     now = datetime.now(timezone.utc)
     for days in (10, 42):
         db.job_postings.insert_one(dict(job_id=str(days), source_job_id=str(days),
-            title_raw="Software Engineer, PTT", source="workday", origin="muse",
+            title_raw="Software Engineer, PTT", source="workday", origin="muse", role_family="software_engineering",
             posted_at=now - timedelta(days=days), status="active", body_state="full",
             locations=[{"country_code": "US"}], requirements={
                 "extractor_version": inv.EXTRACTOR_VERSION - 1,
@@ -58,6 +58,37 @@ def test_prioritize_stale_triage_in_the_monthly_window(monkeypatch):
         d["source_job_id"] for d, title in rows))
     bs._refresh_evidence(db, now, time.monotonic() + 5)
     assert seen == ["10"]
+
+
+def test_refresh_uses_snapshot_ids_and_keeps_partial_results_on_timeout(monkeypatch):
+    import mongomock
+    from datetime import datetime, timedelta, timezone
+    import time
+    from pymongo.errors import ExecutionTimeout
+    from services import board_snapshot as bs, job_ingest_worker as worker
+    db = mongomock.MongoClient().db
+    now = datetime.now(timezone.utc)
+    db.board_snapshots.insert_one({"source": "workday", "built_at": now, "result": {"jobs": [
+        {"job_id": "recover", "title": "Software Engineer", "fit": {
+            "hard_constraints": [{"type": "job_evidence", "status": "missing"}]}},
+        {"job_id": "current", "title": "Software Engineer", "fit": {
+            "hard_constraints": [{"type": "job_evidence", "status": "missing"}]}}]}})
+    for key in ("recover", "current"):
+        db.job_postings.insert_one(dict(job_id=key, source_job_id=key, title_raw="Software Engineer",
+            source="workday", posted_at=now - timedelta(days=10), status="active", body_state="full",
+            locations=[{"country_code": "US"}], requirements={
+                "extractor_version": inv.EXTRACTOR_VERSION - int(key == "recover")}))
+    find = db.job_postings.find
+    def slow(query, *args, **kwargs):
+        if "job_id" not in query:
+            raise ExecutionTimeout("slow scan")
+        return find(query, *args, **kwargs)
+    monkeypatch.setattr(db.job_postings, "find", slow)
+    seen = []
+    monkeypatch.setattr(worker, "_reread_stored", lambda src, rows, **kw: seen.extend(
+        d["source_job_id"] for d, title in rows))
+    bs._refresh_evidence(db, now, time.monotonic() + 15)
+    assert seen == ["recover"]
 
 
 def test_old_technical_triage_does_not_create_a_clinical_gap():
