@@ -436,6 +436,28 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
             spec = (doc.get("tech") or {}).get("role_specialties") or []
             if any(s.intersection(spec) and len(k.intersection(req)) >= 3 for s, k in evidence):
                 targets.append(doc)
+    # Disjoint from the ordinary retrieval paths. Keep a single resume's
+    # work/project evidence with the candidate until that resume is scored.
+    from services import opportunity_recall as recall
+    secondary = sorted(set(families) & recall.FAMILIES)
+    if profiles and secondary:
+        known = {d["job_id"] for d in own + targets}
+        candidates = read(exclude_families=families, duty_families=secondary, limit=TITLE_SLICE)
+        before = len(targets)
+        for doc in candidates:
+            if doc["job_id"] in known:
+                continue
+            req = doc.get("requirements") or {}
+            groups = {"direct": [], "related": []}
+            for entry in profiles:
+                tier = recall.match(req, entry.get("profile") or {})
+                if tier:
+                    groups[tier].append(entry)
+            if groups["direct"] or groups["related"]:
+                tier = "direct" if groups["direct"] else "related"
+                targets.append(dict(doc, _duty_match=(tier, groups[tier])))
+        logger.info("duty retrieval scanned=%d added=%d at_limit=%s",
+                    len(candidates), len(targets) - before, len(candidates) >= TITLE_SLICE)
     return own, targets
 
 
@@ -889,8 +911,9 @@ def _score_rows(rows: List[Dict[str, Any]], user_email: str,
 
     profiles = profile.get("_profiles") or []
     for row in rows:
+        matched = row.pop("_duty_profiles", None)
         verdict = fit_score.score_one_best(
-            profiles, jd_text="", title=row.get("title") or "",
+            matched or profiles, jd_text="", title=row.get("title") or "",
             location=row.get("location") or "",
             job={"requirements": row.get("_requirements")},
         )
@@ -1195,6 +1218,8 @@ def _dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "days_ago": row.get("days_ago")}
 
     def _better(new: Dict[str, Any], prev: Dict[str, Any]) -> bool:
+        if bool(new.get("_duty_profiles")) != bool(prev.get("_duty_profiles")):
+            return not new.get("_duty_profiles")
         new_direct = new.get("board_kind") != "marketplace"
         prev_direct = prev.get("board_kind") != "marketplace"
         if new_direct != prev_direct:
@@ -1414,6 +1439,13 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         row = _row_from_posting(doc, tz_offset=tz_offset)
         if row is None:
             continue
+        if personalized and doc.get("_duty_match"):
+            tier, row["_duty_profiles"] = doc["_duty_match"]
+            row["duty_match"] = tier
+            if tier == "related":
+                row["related_opportunity"] = True
+                row["related_reason"] = ("Your work or projects overlap with these duties. "
+                                         "Check the role and required qualifications.")
         if personalized and doc.get("level_evidence"):
             row["_fixed_level"] = True
         row.update(ep.public_blocks(doc))
@@ -1501,6 +1533,9 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         preferred = re.compile(pattern, re.I) if pattern else None
 
         def _in_family(row: Dict[str, Any]) -> bool:
+            if row.get("duty_match"):
+                return (personalized and _supported_match(row, require_alignment=True)
+                        and row.get("match_score", 0) >= 65)
             if personalized and _supported_match(row, require_alignment=True):
                 return True
             title = row.get("title") or ""
@@ -1533,10 +1568,15 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         _sponsorship_from_stored_requirements(rows)
     except Exception as exc:  # pragma: no cover - enrichment is best effort
         logger.warning("inventory_feed: sponsorship skipped: %s", type(exc).__name__)
+    # Optional matches have their own budget. They cannot displace a
+    # default card, including a low-scoring card or a non-US result.
+    reviews = [r for r in rows if r.get("related_opportunity")]
+    rows = [r for r in rows if not r.get("related_opportunity")]
     rows = (_cap_keeping_own_level([r for r in rows if r.get("geo_us", True)], user_email,
                                    allow_overflow=personalized)
             + [r for r in rows if r.get("geo_us") is False][:INTL_KEEP])
 
+    rows.extend(reviews[:200])
     _attach_feasibility(rows, skills, resume_years)
     rows.sort(key=lambda j: (
         marketplace_sort_key(j),

@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.22"
+FIT_SCORE_VERSION = "fit-v2.23"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -140,7 +140,8 @@ FIT_SCORE_VERSION = "fit-v2.22"
 _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
-     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21", FIT_SCORE_VERSION})
+     "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
+     "fit-v2.22", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -2945,8 +2946,10 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
         jd["additional_skills"] = jd_profile.read_additional_skills(
             skill_blob, find_skills(skill_blob), duties)
     specialty = engineering_specialty(title_blob, blob)
+    from services import opportunity_recall
 
     return {
+        **opportunity_recall.extract(title_blob, required_region),
         "content_hash": content_hash(jd_text, title),
         "score_version": FIT_SCORE_VERSION,
         "requirements_source": source,
@@ -2964,7 +2967,9 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
             classify_role(title_blob) or classify_role(_HR_CONTACT.sub(" ", skill_blob[:3000]))),
         "engineering_specialty": specialty,
         "focus_area": role_focus.identify(title_blob, required_region),
-        "enrollment_required": bool(re.search(
+        "enrollment_required": not re.search(
+            r"\b(?:if (?:you are )?|(?:applicants|students|candidates) who are )currently enrolled"
+            r".{0,65}must graduate", required_region) and bool(re.search(
             r"\b(?:(?:must be|are required to be|must remain) (?:currently )?enrolled in"
             r"|currently (?:enrolled in|pursuing) (?:an? )?(?:undergraduate |graduate )?degree"
             r"|expected to continue enrollment in)\b", required_region)),
@@ -4767,6 +4772,19 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
             "cap": CONSTRAINT_CAPS["occupation_evidence"],
             "detail": "The posting lists a doctorate as the minimum. Your resume shows a lower degree. "
                       "Check the education requirement before applying.",
+        })
+    from services import opportunity_recall
+    for key in sorted(opportunity_recall.verification(reqs, prof)):
+        if key == "doctorate" and education.get("min_level") == 4:
+            continue
+        if key == "enrollment" and reqs.get("enrollment_required"):
+            continue
+        if key == "clearance" and reqs.get("clearance_required"):
+            continue
+        constraints.append({
+            "type": "occupation_evidence", "status": "unknown", "hard_requirement": True,
+            "cap": CONSTRAINT_CAPS["occupation_evidence"],
+            "detail": f"Verify the required {key} qualification. It is unconfirmed on this resume.",
         })
     if reqs.get("citizenship_required"):
         constraints.append({

@@ -347,6 +347,13 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
         if isinstance(result, dict) and result.get("ok") is not False:
             save(email, key, sig, result, built_by="refresh", seconds=took)
             report[key] = len(result.get("jobs") or [])
+            if key in {"careers", "workday"}:
+                try:
+                    from services import opportunity_recall
+                    opportunity_recall.audit(email, key, result.get("jobs") or [])
+                except Exception as exc:
+                    logger.warning("board recall audit unavailable source=%s error=%s",
+                                   key, type(exc).__name__)
         else:
             report[key] = "empty"
     return report
@@ -409,9 +416,23 @@ def _refresh_evidence(db, now, deadline):
         logger.info("board refresh using available candidate ids after snapshot timeout")
 
     month = {"posted_at": {"$gte": now - timedelta(days=30)}}
-    batches = [{**month, "job_id": {"$in": list(ids)[:1500]}}
+    from services import opportunity_recall
+    # Give undated listings and stale interdisciplinary roles an independent
+    # chance before a high-volume recent family fills every slot.
+    batches = [
+        {"posted_at": None, "first_seen_at": month["posted_at"],
+         "title_raw": {"$regex": opportunity_recall.PRIORITY, "$options": "i"}},
+        {**month, "role_family": {"$in": ["hardware_engineering", "other", "hospitality"]},
+         "title_raw": {"$regex": r"\b(?:product engineer|engineer,? product|aiml resident|"
+                                  r"graduate program(?:me)?.{0,35}(?:data|ai)|perception engineer|"
+                                  r"assistant manager|technical staff.{0,12}ai/ml)\b", "$options": "i"}},
+        {**month, "role_family": "data_science",
+         "title_raw": {"$regex": r"\bdata scientist.{0,15}\bai\b", "$options": "i"}},
+    ]
+    batches += [{**month, "job_id": {"$in": list(ids)[:1500]}}
                for ids in (urgent, thin_rows, related) if ids]
     batches += [
+        {**month, "title_raw": {"$regex": opportunity_recall.PRIORITY, "$options": "i"}},
         {**month, "requirements.required_skills": "patient assessment",
          "role_family": {"$in": ["software_engineering", "devops", "other"]},
          "title_raw": {"$regex": r"\b(?:engineer|developer|administrator|technician)\b", "$options": "i"}},

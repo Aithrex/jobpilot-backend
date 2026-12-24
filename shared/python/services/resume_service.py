@@ -128,6 +128,8 @@ def fit_feed_result(result: Any, max_bytes: int = POLL_RESULT_MAX_BYTES, *,
         if not isinstance(days, (int, float)):
             days = row.get("first_seen_days_ago")
         days = days if isinstance(days, (int, float)) else 999
+        if personalized and row.get("related_opportunity"):
+            return (-1, score, -days)
         if (personalized and row.get("geo_us", True) and row.get("sponsorship") != "refused"
                 and inventory_feed._supported_match(row)):
             return (2, score, -days)

@@ -205,7 +205,7 @@ NORMALIZATION_VERSION = 4
 # v24: occupation evidence, engineering context and lists of alternative skills.
 # v25: flattened qualification headings, legal footers and longer skill choices.
 # v26: clinical triage, engineering duties and degree/experience alternatives.
-EXTRACTOR_VERSION = 26
+EXTRACTOR_VERSION = 27
 # The fit-score engine version a stored score belongs to (ADR-002 makes this
 # mandatory on every stored and served score).
 SCORING_VERSION = 1
@@ -439,6 +439,17 @@ def _safe_skills(values: Any, limit: int = 60) -> List[str]:
         s = canonical_stored_skill(_safe_str(v, 80).lower().strip())
         if s and s not in out:
             out.append(s)
+    return out
+
+
+def _secondary_fields(payload):
+    from services import opportunity_recall as recall
+    out = {}
+    for key, allowed in (("duty_families", recall.FAMILIES), ("duty_tracks", recall.TRACKS),
+                         ("mandatory_checks", recall.CHECKS)):
+        values = payload.get(key)
+        if isinstance(values, list):
+            out[key] = sorted({v for v in values[:24] if isinstance(v, str) and v in allowed})
     return out
 
 
@@ -1959,6 +1970,7 @@ def mark_requirements_parsed(
         # charset whitelist is the right guard.
         "score_version": _safe_version(payload.get("score_version")),
         "requirements_source": _safe_key(payload.get("requirements_source"), 30),
+        **_secondary_fields(payload),
         "required_skills": _safe_skills(payload.get("required_skills")),
         "preferred_skills": _safe_skills(payload.get("preferred_skills")),
         "required_years": payload.get("required_years"),
@@ -2800,6 +2812,7 @@ def find_active_fresh(
     include_undated: bool = False,
     title_pattern: Optional[str] = None,
     role_specialties: Optional[Iterable[str]] = None,
+    duty_families: Optional[Iterable[str]] = None,
     exclude_families: Optional[Iterable[str]] = None,
     senior_years_limit: Optional[int] = None,
     now: Optional[datetime] = None,
@@ -2900,7 +2913,7 @@ def find_active_fresh(
         query["role_family"] = seen_f[0]
     elif seen_f:
         query["role_family"] = {"$in": seen_f}
-    elif exclude_families and title_pattern:
+    elif exclude_families and (title_pattern or duty_families):
         excluded = [v for v in map(_safe_family, exclude_families) if v]
         if excluded:
             query["role_family"] = {"$nin": excluded}
@@ -2954,6 +2967,8 @@ def find_active_fresh(
         if not specialties:
             return []
         query["tech.role_specialties"] = {"$in": specialties[:40]}
+    if duty_families:
+        query["requirements.duty_families"] = {"$in": [_safe_family(f) for f in duty_families][:20]}
     if isinstance(title_pattern, str) and title_pattern:
         query["title_raw"] = {"$regex": title_pattern[:8000], "$options": "i"}
 
