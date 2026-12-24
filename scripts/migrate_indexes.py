@@ -755,6 +755,10 @@ INDEX_SPECS = [
     ("job_postings", [("status", ASCENDING), ("role_family", ASCENDING),
                       ("cost_class", ASCENDING), ("posted_at", DESCENDING)],
      {"name": "active_role_cost_posted_at"}),
+    ("job_postings", [("requirements.duty_families", ASCENDING),
+                      ("source", ASCENDING), ("posted_at", DESCENDING)],
+     {"name": "active_duty_source_date",
+      "partialFilterExpression": {"status": "active", "requirements.duty_families": {"$exists": True}}}),
     # Same path with NO role filter (browse all fresh postings for a cost
     # class). role_family sits between status and posted_at in the index above,
     # so omitting it would leave a gap and force a blocking sort — hence this
