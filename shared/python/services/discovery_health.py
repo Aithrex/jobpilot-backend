@@ -15,23 +15,32 @@ logger = logging.getLogger(__name__)
 
 def reach(rows, levels, titles):
     """Count unique, dated, actionable good matches on a completed board."""
-    counts = Counter(jobs_7d=0, duplicate_ids=0, missing_links=0, undated=0)
+    counts = Counter(jobs_7d=0, duplicate_ids=0, missing_links=0, undated=0,
+                     outside_us=0, level_filtered=0, sponsor_refusal=0, unsupported=0,
+                     low_score=0, related_only=0, outside_window=0)
     seen, employers, covered = set(), set(), set()
     patterns = {p: re.compile(pattern, re.I)
                 for p in feed.title_phrases(titles, cap=52) if (pattern := feed.title_pattern([p]))}
     for row in rows:
-        if row.get("related_opportunity") or not row.get("geo_us", True):
-            continue
-        band = experience_view._VIEW_OF_BAND.get(row.get("seniority"))
-        if levels and band and band not in levels:
-            continue
-        if row.get("sponsorship") == "refused":
+        if row.get("related_opportunity"):
+            counts["related_only"] += 1
             continue
         age = row.get("days_ago")
         if age is None:
             counts["undated"] += 1
             continue
         if not 0 <= age < 7:
+            counts["outside_window"] += 1
+            continue
+        if not row.get("geo_us", True):
+            counts["outside_us"] += 1
+            continue
+        band = experience_view._VIEW_OF_BAND.get(row.get("seniority"))
+        if levels and band and band not in levels:
+            counts["level_filtered"] += 1
+            continue
+        if row.get("sponsorship") == "refused":
+            counts["sponsor_refusal"] += 1
             continue
         if not str(row.get("apply_link") or "").startswith(("https://", "http://")):
             counts["missing_links"] += 1
@@ -41,7 +50,11 @@ def reach(rows, levels, titles):
             counts["duplicate_ids"] += 1
             continue
         seen.add(key)
-        if not feed._supported_match(row) or (row.get("match_score") or 0) < 65:
+        if not feed._supported_match(row):
+            counts["unsupported"] += 1
+            continue
+        if (row.get("match_score") or 0) < 65:
+            counts["low_score"] += 1
             continue
         counts["jobs_7d"] += 1
         employer = row.get("canonical_employer_id") or str(row.get("company") or "").casefold()
@@ -51,8 +64,25 @@ def reach(rows, levels, titles):
         covered.update(p for p, rx in patterns.items() if p not in covered and rx.search(title))
     jobs = counts["jobs_7d"]
     priority = "zero" if not jobs else "thin" if jobs < 10 or len(employers) < 3 else "normal"
+    # The largest observed loss within the week is a place to investigate,
+    # never evidence that the user should loosen a constraint.
+    losses = {
+        "eligibility_or_preferences": counts["outside_us"] + counts["level_filtered"] + counts["sponsor_refusal"],
+        "match_evidence": counts["unsupported"] + counts["low_score"],
+        "listing_quality": counts["missing_links"] + counts["duplicate_ids"],
+    }
+    review = None
+    if priority != "normal":
+        if any(losses.values()):
+            review = max(losses, key=losses.get)
+        elif not jobs and (counts["outside_window"] or counts["undated"]):
+            review = "fresh_supply"
+        elif jobs and len(employers) < 3:
+            review = "employer_breadth"
+        else:
+            review = "retrieval_or_supply"
     return dict(counts, employers_7d=len(employers), unmatched_phrases=len(patterns) - len(covered),
-                priority=priority)
+                priority=priority, review=review)
 
 
 def check_sources(db, now, boards):
