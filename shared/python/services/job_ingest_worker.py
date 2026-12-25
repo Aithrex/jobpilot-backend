@@ -651,12 +651,15 @@ def _load_career_members() -> List[Dict[str, Any]]:
         if source_of_vendor(ats) != SOURCE_CAREER:
             continue
         if engine == "career_pages":
+            from services.mnc_catalog import board_slug
+            board = board_slug(row)
+            slug = _slug(board)
             seen.setdefault(f"{ats}-{slug}", {
                 "member_key": f"{ats}-{slug}",
                 "source": SOURCE_CAREER,
                 "vendor": ats,
                 "ats": ats,
-                "slug": _board_token(row.get("slug")) or slug,
+                "slug": _board_token(board) or slug,
                 "display_name": name,
                 "industry": _mnc_industry(row),
             })
@@ -687,13 +690,6 @@ def _load_career_members() -> List[Dict[str, Any]]:
 # reports that as a configuration gap rather than pretending the employer has no
 # openings. A seed here would be a member that can only ever return zero.
 _SEED_ENDPOINTS: Tuple[Dict[str, Any], ...] = (
-    # SAP's official English sitemap, 2026-12-25. 1,588 URLs and three
-    # sampled JobPostings with employer, requisition, date and location.
-    # SAP's old SuccessFactors search no longer serves these vacancies.
-    {"vendor": "job_sitemap", "tenant": "sap", "host": "jobs.sap.com",
-     "display_name": "SAP", "industry": "tech",
-     "extra": {"requisition_ids": True, "job_path": r"^/en/jobs/\d+/[^/]+/?$",
-               "sitemaps": ["https://jobs.sap.com/en/jobs/sitemap.xml"]}},
     # Snap publishes a complete list on /jobs. Its sitemap links redirect to /404.
     {"vendor": "job_sitemap", "tenant": "snapchat", "host": "careers.snap.com",
      "display_name": "Snap Inc.", "industry": "tech", "extra": {"requisition_ids": True}},

@@ -31,8 +31,8 @@ Re-probed 2026-09-15, and TWO of those entries were wrong about themselves:
   * **SuccessFactors RMK has a provider** (`ats_providers/successfactors.py`)
     and it works. It had never been run against the live vendor from an
     environment with a network; `careers.ey.com` returns 300 rows through it on
-    the first try, against a published total of 8,297. The blocker for SAP
-    itself is not the vendor, it is that nobody probed it.
+    the first try, against a published total of 8,297. SAP itself has since
+    moved to a public SmartRecruiters board, verified 2026-12-25.
 
 Re-probed the same day and confirmed NOT reachable, each for a different
 reason worth keeping straight: Google (robots.txt Disallows every paged
@@ -42,7 +42,7 @@ SAIC and Cognizant (Cloudflare interstitial), General Dynamics (403).
 `docs/sourcing/h1b-sponsor-board-discovery.md` has the probe record.
 
 Row shape: {display_name, slug, sector, engine, ...engine-specific}:
-  engine "career_pages": + ats                     (slug = board slug)
+  engine "career_pages": + ats, optional tenant    (defaults to slug)
   engine "enterprise":   + fetcher, host, extra    (ENTERPRISE_FETCHERS config)
   engine "workday":      + tenant, wd_host, site   (CXS fetcher config)
   engine "orc":          + host, extra{site_number}  (Oracle Recruiting Cloud
@@ -71,6 +71,14 @@ MNC_SECTORS: Tuple[str, ...] = (
 
 MNC_ENGINES: Tuple[str, ...] = (
     "career_pages", "enterprise", "workday", "orc", "uber", "aggregator")
+
+
+def board_slug(row: Dict[str, Any]) -> str:
+    """Resolve direct ATS boards without changing the user's company filter key."""
+    if row.get("engine") == "career_pages" and row.get("tenant"):
+        return row["tenant"]
+    return row["slug"]
+
 
 MNC_CATALOG: List[Dict[str, Any]] = [
     # ── big_tech ─────────────────────────────────────────────────────────
@@ -138,8 +146,12 @@ MNC_CATALOG: List[Dict[str, Any]] = [
     {"display_name": "Oracle", "slug": "oracle", "sector": "enterprise_software",
      "engine": "orc", "host": "eeho.fa.us2.oraclecloud.com",
      "extra": {"site_number": "CX_1"}},
+    # jobs.sap.com/en/jobs/744000166414001/senior-ai-engineer/ and
+    # requisition 744000152881719 match this public board by ID, title and date.
+    # Keep "sap" for saved company filters. The board uses a different tenant.
     {"display_name": "SAP", "slug": "sap", "sector": "enterprise_software",
-     "engine": "aggregator", "aliases": ["sap america"]},
+     "engine": "career_pages", "ats": "smartrecruiters",
+     "tenant": "SAPITBusinessSysteme", "aliases": ["sap america"]},
     {"display_name": "ServiceNow", "slug": "servicenow", "sector": "enterprise_software",
      "engine": "career_pages", "ats": "smartrecruiters"},
     {"display_name": "Workday", "slug": "workday", "sector": "enterprise_software",

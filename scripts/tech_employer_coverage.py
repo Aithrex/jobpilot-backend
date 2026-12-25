@@ -107,11 +107,11 @@ def load_catalog_members() -> Dict[str, Dict[str, Any]]:
     except Exception as exc:                       # pragma: no cover
         print(f"  ! career catalog unavailable: {exc}", file=sys.stderr)
     try:
-        from services.mnc_catalog import MNC_CATALOG
+        from services.mnc_catalog import MNC_CATALOG, board_slug
         for r in MNC_CATALOG:
             out.setdefault(_norm_name(r["display_name"]), {
                 "display_name": r["display_name"], "vendor": r.get("ats"),
-                "tenant": r.get("slug"), "industry": r.get("sector"),
+                "tenant": board_slug(r), "industry": r.get("sector"),
                 "registry": "mnc_catalog"})
     except Exception:                              # pragma: no cover
         pass

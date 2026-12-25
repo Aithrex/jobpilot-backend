@@ -117,9 +117,9 @@ def _catalog_names() -> Dict[Tuple[str, str], str]:
     except Exception as exc:  # pragma: no cover
         logger.debug("employer_identity: career catalog unavailable: %s", exc)
     try:
-        from services.mnc_catalog import MNC_CATALOG
+        from services.mnc_catalog import MNC_CATALOG, board_slug
         for r in MNC_CATALOG:
-            put(r.get("ats"), r.get("slug"), r.get("display_name"))
+            put(r.get("ats"), board_slug(r), r.get("display_name"))
     except Exception:  # pragma: no cover
         pass
     return out

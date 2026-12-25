@@ -46,7 +46,7 @@ from services.career_pages_service import (
     _write_cache,
 )
 from services.domain_classifier import user_role_noun_re
-from services.mnc_catalog import MNC_CATALOG, MNC_ENGINES, MNC_SECTORS
+from services.mnc_catalog import MNC_CATALOG, MNC_ENGINES, MNC_SECTORS, board_slug
 from services.workday_cxs_fetcher import _fetch_tenant
 from services.workday_jobs_service import (
     GLOBAL_KEEP,
@@ -161,7 +161,7 @@ def _company_dict(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "display_name": row["display_name"],
         "ats": ats,
-        "slug": row["slug"],
+        "slug": board_slug(row),
         "industry": row["sector"],
         "host": row.get("host", ""),
         "extra": row.get("extra") or {},

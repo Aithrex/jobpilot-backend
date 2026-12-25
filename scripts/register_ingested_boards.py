@@ -110,10 +110,10 @@ def curated_rows() -> Dict[Tuple[str, str], str]:
     except Exception:
         pass
     try:
-        from services.mnc_catalog import MNC_CATALOG
+        from services.mnc_catalog import MNC_CATALOG, board_slug
         for r in MNC_CATALOG:
-            t = str(r.get("slug") or "").strip().lower()
-            v = vendor_key(r.get("fetcher") or r.get("engine"))
+            t = board_slug(r).strip().lower()
+            v = vendor_key(r.get("ats") or r.get("fetcher") or r.get("engine"))
             if t and r.get("display_name"):
                 out.setdefault((v or t, t), str(r["display_name"]))
     except Exception:
