@@ -153,7 +153,9 @@ def review_domains(db, now):
     query = {"source": "careers", "built_at": {"$gte": now - timedelta(days=1), "$lte": now},
              "delivery.families": {"$exists": True}}
     docs = db.board_snapshots.find(query, {"delivery": 1, "_id": 0}, max_time_ms=1500)
-    for doc in docs.sort("built_at", -1).limit(500):
+    # A server-side sort sees multi-megabyte boards before projection.
+    # Stream a bounded 24-hour sample and sort only the domain totals below.
+    for doc in docs.limit(500):
         stats = doc["delivery"]
         for family in set(stats["families"]):
             counts = totals[family]
