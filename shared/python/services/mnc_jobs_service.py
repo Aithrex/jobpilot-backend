@@ -626,6 +626,9 @@ def run_mnc_search(
                 else:
                     jobs_c = _fetch_aggregator(r, title_terms)
             except Exception as e:
+                from services.job_service import JSearchUnavailable
+                if isinstance(e, JSearchUnavailable):
+                    return [], e.diagnostic
                 return [], type(e).__name__
             jobs_c = [j for j in jobs_c
                       if j.get("days_ago") is not None and j["days_ago"] <= WINDOW_DAYS]

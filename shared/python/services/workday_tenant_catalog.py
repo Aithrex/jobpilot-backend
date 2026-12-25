@@ -1078,6 +1078,14 @@ WORKDAY_TENANT_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Alteryx", "tenant": "alteryx", "wd_host": "wd108", "site": "AlteryxCareers", "industry": "tech"},
     {"display_name": "NiSource", "tenant": "nisource", "wd_host": "wd1", "site": "NiSource", "industry": "energy"},
     {"display_name": "Schweitzer Engineering Laboratories", "tenant": "selinc", "wd_host": "wd1", "site": "SEL", "industry": "energy"},
+    # Direct employer Workday links, checked against public CXS listings 2026-12-25.
+    # https://hr.mercer.edu/prospective-employees/career-opportunities/ (27-174)
+    {"display_name": "Mercer University", "tenant": "merceruniversity", "wd_host": "wd1", "site": "external", "industry": "education"},
+    # https://www.r1rcm.com/careers/jobs/us-inpatient-coding-quality-associate (R260000008897)
+    {"display_name": "R1 RCM", "tenant": "r1rcm", "wd_host": "wd1", "site": "R1RCM", "industry": "healthtech"},
+    # https://careers.kodiakgas.com/ links this board. Use the original
+    # requisition date, not the microsite's more recent import timestamp.
+    {"display_name": "Kodiak Gas Services", "tenant": "kodiakgas", "wd_host": "wd12", "site": "KodiakGasCareers", "industry": "energy"},
 ]
 
 INDUSTRIES: List[str] = sorted({row["industry"] for row in WORKDAY_TENANT_CATALOG})

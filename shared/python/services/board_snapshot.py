@@ -34,8 +34,12 @@ import json
 import logging
 import os
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+
+from bson import BSON
+from bson.errors import InvalidBSON
 
 from services import fit_score
 
@@ -220,6 +224,30 @@ def seen_through(email: str) -> Optional[str]:
     return at.isoformat() if at else None
 
 
+# Large tabs can be several MB. Keep the original fields for the evidence
+# refresh, Browser Radar and old processes during rolling deployments. A
+# single projection below sends only one representation over the DB link.
+_PACK_LIMIT = 15_000_000  # reserve room for metadata under Mongo's 16 MiB cap
+
+
+def _pack(result: Dict[str, Any], built_at: datetime) -> Optional[Dict[str, Any]]:
+    raw = BSON.encode(result)
+    if len(raw) < 128_000 or len(raw) >= _PACK_LIMIT:
+        return None
+    compressed = zlib.compress(raw, level=1)
+    if len(compressed) * 2 > len(raw) or len(raw) + len(compressed) > _PACK_LIMIT:
+        return None
+    return {"built_at": built_at, "data": compressed}
+
+
+def _unpack(data: bytes) -> Dict[str, Any]:
+    reader = zlib.decompressobj()
+    raw = reader.decompress(data, _PACK_LIMIT)
+    if not reader.eof or reader.unused_data or len(raw) >= _PACK_LIMIT:
+        raise ValueError("Invalid or oversized board tab")
+    return BSON(raw).decode()
+
+
 def save(email: str, key: str, sig: str, result: Dict[str, Any], *,
          built_by: str, seconds: Optional[float] = None) -> None:
     """Store one built tab. Sized like a poll response, so a stored board can
@@ -229,13 +257,14 @@ def save(email: str, key: str, sig: str, result: Dict[str, Any], *,
     from services.resume_service import fit_feed_result
     db = _db()
     _ensure_indexes(db)
+    result = fit_feed_result(result)
     now = _now()
     db[SNAPSHOTS].update_one(
         {"_id": f"{email}|{key}"},
         {"$set": {
             "user_email": email, "source": key, "sig": sig,
             "score_version": fit_score.FIT_SCORE_VERSION,
-            "result": fit_feed_result(result),
+            "result": result, "packed": _pack(result, now),
             "built_at": now, "built_by": built_by,
             "build_seconds": round(seconds, 2) if seconds is not None else None,
             "expire_at": now + timedelta(days=KEEP_DAYS),
@@ -283,8 +312,15 @@ def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str
     oldest: Optional[datetime] = None
     all_fresh = True
     # Never serve a prior scorer's cards while the scheduled rebuild catches up.
-    for doc in _db()[SNAPSHOTS].find({"user_email": email, "sig": sig,
-                                      "score_version": fit_score.FIT_SCORE_VERSION}):
+    coll = _db()[SNAPSHOTS]
+    match = {"user_email": email, "sig": sig, "score_version": fit_score.FIT_SCORE_VERSION,
+             "built_at": {"$gte": now - timedelta(seconds=MAX_SERVE_SECONDS)}}
+    # An old worker can replace result and built_at without replacing packed.
+    # Use the copy only for the exact build written atomically with it.
+    projection = {"source": 1, "built_at": 1, "result": {"$cond": [
+        {"$eq": ["$packed.built_at", "$built_at"]},
+        {"$ifNull": ["$packed.data", "$result"]}, "$result"]}}
+    for doc in coll.aggregate([{"$match": match}, {"$project": projection}]):
         key = doc.get("source")
         built = _aware(doc.get("built_at"))
         if key not in SOURCES or built is None:
@@ -292,7 +328,17 @@ def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str
         age = (now - built).total_seconds()
         if age > MAX_SERVE_SECONDS:
             continue
-        out["sources"][key] = doc.get("result")
+        result = doc.get("result")
+        if not isinstance(result, dict):
+            try:
+                if not isinstance(result, bytes):
+                    raise ValueError("Missing board payload")
+                result = _unpack(result)
+            except (InvalidBSON, ValueError, zlib.error):
+                logger.warning("board snapshot: unreadable packed tab source=%s", key)
+                original = coll.find_one(dict(match, _id=doc["_id"], built_at=built), {"result": 1})
+                result = (original or {}).get("result")
+        out["sources"][key] = result
         oldest = built if oldest is None or built < oldest else oldest
         if age > FRESH_SECONDS or _local_day(built, tz) != _local_day(now, tz):
             all_fresh = False
@@ -420,7 +466,10 @@ def _refresh_evidence(db, now, deadline):
     import re
     affected = re.compile(r"\b(?:software|solutions?|forward deployed|cloud support|"
                           r"systems?|infrastructure|triage) engineer\b", re.I)
-    urgent, thin_rows, related = {}, {}, {}
+    clinical = re.compile(r"\b(?:coder|coding (?:specialist|coordinator|auditor|compliance|quality|data)|"
+                          r"(?:medical|inpatient|outpatient|risk adjustment|professional) coding|"
+                          r"drg (?:reviewer|validator)|clinical documentation)\b", re.I)
+    urgent, thin_rows, related, clinical_ids = {}, {}, {}, {}
     projection = {"result.jobs." + key: 1 for key in
                   ("job_id", "title", "fit.hard_constraints.type", "fit.hard_constraints.status")}
     try:
@@ -430,6 +479,8 @@ def _refresh_evidence(db, now, deadline):
         for snap in snapshots:
             for row in (snap.get("result") or {}).get("jobs") or []:
                 jid = row.get("job_id")
+                if isinstance(jid, str) and clinical.search(row.get("title") or ""):
+                    clinical_ids[jid] = None
                 if not isinstance(jid, str) or not affected.search(row.get("title") or ""):
                     continue
                 gaps = (row.get("fit") or {}).get("hard_constraints") or []
@@ -444,9 +495,31 @@ def _refresh_evidence(db, now, deadline):
 
     month = {"posted_at": {"$gte": now - timedelta(days=30)}}
     from services import opportunity_recall
+    # Scope the scoring upgrade to dated, recent specialist jobs. Reuse the
+    # existing time/row budget and content hash checks instead of invalidating
+    # requirements for the entire inventory.
+    upgrade = {
+        "requirements.extractor_version": {"$lte": inv.EXTRACTOR_VERSION},
+        "requirements.score_version": {"$ne": fit_score.FIT_SCORE_VERSION},
+    }
     # Give undated listings and stale interdisciplinary roles an independent
     # chance before a high-volume recent family fills every slot.
     batches = [
+        # Coding roles span many legacy families. Reuse the unique job id index.
+        {**upgrade, **month, "job_id": {"$in": list(clinical_ids)[:500]},
+         "title_raw": {"$regex": clinical.pattern, "$options": "i"}},
+        # A role lost to an incorrect senior level can be absent from every board.
+        {**upgrade, "posted_at": {"$gte": now - timedelta(days=8)},
+         "role_family": "hardware_engineering",
+         "title_raw": {"$regex": r"\bengineer (?:i\s*/\s*ii|\(entry[ ,/-]+(?:staff|senior)|"
+                                 r"associate\s*[-–]\s*principal)\b", "$options": "i"}},
+        # A bare coder may not have passed the old clinical evidence gate.
+        {**upgrade, "posted_at": {"$gte": now - timedelta(days=8)},
+         "role_family": {"$in": ["accounting", "legal", "physician"]},
+         "title_raw": {"$regex": r"^coder\b", "$options": "i"}},
+        {**upgrade, "posted_at": {"$gte": now - timedelta(days=8)},
+         "role_family": "software_engineering",
+         "title_raw": {"$regex": r"^distribution (?:planning )?engineer \(entry\b", "$options": "i"}},
         {"posted_at": None, "first_seen_at": month["posted_at"],
          "role_family": {"$in": ["security", "data_engineering"]},
          "title_raw": {"$regex": r"\b(?:security specialist|database engineer)\b", "$options": "i"}},
@@ -482,6 +555,7 @@ def _refresh_evidence(db, now, deadline):
     ]
     pending = defaultdict(list)
     chosen = set()
+    upgrades_left = 64
     for match in batches:
         if len(chosen) >= cap or time.monotonic() >= deadline:
             break
@@ -495,9 +569,16 @@ def _refresh_evidence(db, now, deadline):
                 rows = rows.hint("active_role_cost_posted_at")
             if "job_id" not in match:
                 rows = rows.sort("first_seen_at" if by_seen else "posted_at", -1)
-            for doc in rows.limit(20 if by_seen else cap):
+            refresh_skills = "requirements.score_version" in match
+            if refresh_skills and not upgrades_left:
+                continue
+            limit = min(cap, 32, upgrades_left) if refresh_skills else (20 if by_seen else cap)
+            for doc in rows.limit(limit):
                 if doc["_id"] in chosen or doc.get("source") not in worker.SOURCES:
                     continue
+                if refresh_skills:
+                    upgrades_left -= 1
+                    doc["_refresh_skills"] = True
                 pending[doc["source"]].append((doc, doc.get("title_raw") or ""))
                 chosen.add(doc["_id"])
                 if len(chosen) >= cap:

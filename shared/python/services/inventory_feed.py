@@ -391,9 +391,13 @@ def _clinical_coder(title: str, requirements: Dict[str, Any]) -> bool:
         return False
     jd = requirements.get("jd")
     skills = (jd.get("additional_skills") or []) if isinstance(jd, dict) else []
+    evidence = [*skills, *(requirements.get("required_skills") or [])]
+    if any(re.search(r"\bsoftware (?:development|engineering|programming)\b", str(s), re.I)
+           for s in evidence):
+        return False
     return any(re.search(r"\b(?:clinical documentation|coding compliance|icd[- ]?10|hcpcs|medical records|"
                          r"medical billing|medical coding|health information management)\b", str(s), re.I)
-               for s in [*skills, *(requirements.get("required_skills") or [])])
+               for s in evidence)
 
 
 def _senior_limit(view: Dict[str, Any]) -> Optional[int]:
@@ -459,6 +463,7 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     if "hardware_engineering" in families:
         from services import fit_score
         pattern.append("^" + fit_score.INDUSTRIAL_CANDIDATE.pattern + "$")
+        pattern.append(fit_score._POWER_ROLE.pattern)
     if families == ["medical_coding"]:
         # Newly classified occupations have few indexed rows. Combine exact
         # and alternative titles into one bounded read across legacy buckets.

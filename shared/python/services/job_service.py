@@ -19,6 +19,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlencode
 
@@ -276,6 +277,73 @@ def _sync_saved_job_to_tracker(
 
 class PaidSourceBlocked(RuntimeError):
     """A metered (cost_class=paid) source was reached from guest context."""
+
+
+class JSearchUnavailable(RuntimeError):
+    """An upstream provider error, never an authentication response to our user."""
+
+    def __init__(self, status: int, *, deferred: bool = False):
+        self.status = status
+        self.deferred = deferred
+        self.diagnostic = f"JSearch{'Cooldown' if deferred else 'HTTP'}{status}"
+        super().__init__(self.diagnostic)
+
+
+class _JSearchGate:
+    """Share rejection backoff across employers and users in this process.
+
+    The first already-authorized request checks availability. A healthy
+    provider runs concurrently as usual. No timer or extra paid probe.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._probing = False
+        self._healthy_until = self._retry_at = 0.0
+        self._status = 0
+
+    def get(self, url, **kwargs):
+        with self._condition:
+            if not self._condition.wait_for(lambda: not self._probing, timeout=20):
+                raise TimeoutError("JSearch availability check still running")
+            now = monotonic()
+            if now < self._retry_at:
+                raise JSearchUnavailable(self._status, deferred=True)
+            probe = now >= self._healthy_until
+            if probe:
+                self._probing = True
+        try:
+            # A guest cost context may have started while this caller waited.
+            if in_guest_cost_context():
+                raise PaidSourceBlocked("JSearch is unavailable to guest callers")
+            resp = requests.get(url, **kwargs)
+            if not resp.ok:
+                status = resp.status_code
+                if status in (401, 402, 403, 404, 429):
+                    # Access/billing, retired endpoint or shared rate limit.
+                    # Never log the request, response body, reason or key.
+                    retry = (getattr(resp, "headers", {}) or {}).get("Retry-After", "")
+                    delay = 900
+                    if re.fullmatch(r"[0-9]{1,10}", str(retry)):
+                        delay = max(delay, min(3600, int(retry)))
+                    with self._condition:
+                        self._retry_at = max(self._retry_at, monotonic() + delay)
+                        self._status = status
+                        self._healthy_until = 0.0
+                    logger.warning("JSearch provider unavailable status=%d backoff_seconds=%d", status, delay)
+                raise JSearchUnavailable(status)
+            with self._condition:
+                if self._retry_at <= monotonic():
+                    self._healthy_until = monotonic() + 120
+            return resp
+        finally:
+            if probe:
+                with self._condition:
+                    self._probing = False
+                    self._condition.notify_all()
+
+
+_jsearch_gate = _JSearchGate()
 
 
 _guest_cost_lock = threading.Lock()
@@ -838,14 +906,12 @@ class JobService:
             if employment_type:
                 api_params["employment_types"] = employment_type
             try:
-                resp = requests.get(
+                resp = _jsearch_gate.get(
                     f"{self.JSEARCH_BASE}/search-v2",
                     headers=headers,
                     params=api_params,
                     timeout=20,
                 )
-                if not resp.ok:
-                    raise RuntimeError(f"JSearch returned {resp.status_code} {resp.reason}")
                 data = resp.json() or {}
             except Exception:
                 if call == 0:
@@ -870,8 +936,8 @@ class JobService:
             meta["effective_pages"] += 1
             out.extend(self._normalize_job(j) for j in items if isinstance(j, dict))
             logger.info(
-                "JSearch query=%r date=%s page=%d returned %d items",
-                clean_query, effective_date, page, len(items),
+                "JSearch date=%s page=%d returned %d items",
+                effective_date, page, len(items),
             )
             if not items or (not next_cursor and len(items) < _JSEARCH_PAGE_SIZE):
                 meta["complete"] = True
