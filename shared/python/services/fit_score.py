@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.25"
+FIT_SCORE_VERSION = "fit-v2.26"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,7 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", "fit-v2.23", "fit-v2.24", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1511,6 +1511,20 @@ def _specialty_family(specialty: str) -> str:
             else "hardware_engineering")
 
 
+# HR platform roles often put a module or a seniority marker between the
+# product and occupation. Reuse this bounded vocabulary for legacy inventory.
+HR_PLATFORM = (r"\b(?:workday|hcm|hris|hrms|hr systems?|people systems|hr technology|"
+               r"human resources? information systems?|successfactors|dayforce|ukg|peoplesoft)\b")
+_HR_PLATFORM_ROLE = re.compile(
+    # PeopleSoft alone also serves finance and campus administration.
+    r"(?!\bpeoplesoft\b(?![ -]+(?:hcm|hr|payroll)\b))" +
+    HR_PLATFORM + r"(?:[\s,./&()-]+(?:business|systems?|cloud|core|hr|hcm|ukg|implementation|"
+    r"configuration|compensation|benefits|time|payroll|functional|technical|talent|management|"
+    r"reporting|lead|sr|senior|integrations?)){0,5}[\s,./&()-]+"
+    r"(?:analyst|administrator|consultant|specialist)\b"
+    r"|\b(?:solutions? manager|analyst|specialist|lead)[, -]+(?:hr technology|people systems|hris)\b")
+
+
 def classify_role(text: Any) -> Optional[str]:
     """Role family for a title (or a short blob). Returns None when nothing
     matches. It NEVER falls back to software_engineering: defaulting an
@@ -1526,6 +1540,8 @@ def classify_role(text: Any) -> Optional[str]:
     blob = _INTRAWORD_HYPHEN.sub(" ", _norm(text))
     if not blob.strip():
         return None
+    if len(blob) <= 180 and _HR_PLATFORM_ROLE.search(blob):
+        return "hr"
     if re.fullmatch(r"(?:(?:senior|sr\.?|assistant) )?manager[,\s-]+corporate finance", blob.strip()):
         return "finance"
     if "coder" in blob:
@@ -3800,10 +3816,7 @@ _LEGACY_SPECIALTIES: Dict[str, Tuple[Tuple[str, re.Pattern], ...]] = {
         ("materials", re.compile(r"(?<![a-z])(materials|metallurg\w*)(?![a-z])")),
     ),
     "hr": (
-        ("hr systems", re.compile(
-            r"(?<![a-z])(workday|hcm|hris|hr systems?|people systems|hr technology|"
-            r"successfactors|dayforce|ukg|ultipro|peoplesoft|people analytics|"
-            r"hr data)(?![a-z])")),
+        ("hr systems", re.compile(HR_PLATFORM + r"|\b(?:ultipro|people analytics|hr data)\b")),
         ("recruiting", re.compile(
             r"(?<![a-z])(recruit\w*|talent acquisition|sourcer|sourcing)(?![a-z])")),
         ("total rewards", re.compile(
