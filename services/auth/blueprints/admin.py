@@ -279,6 +279,31 @@ def _pipelines(emails=None):
         return {}
 
 
+def _sign_ins(db, now):
+    """One last_login per account. A sign-in does not establish live presence."""
+    windows = {"24h": 1, "7d": 7, "30d": 30}
+    # One scan independent of the registration-sorted directory page. Only
+    # eight identities leave Mongo, even when the counts cover many accounts.
+    facets = {
+        key: [{"$match": {"last_login": {"$gte": now - timedelta(days=days)}}},
+              {"$count": "n"}]
+        for key, days in windows.items()
+    }
+    facets["latest"] = [{"$sort": {"last_login": -1, "_id": -1}}, {"$limit": 8}]
+    report = next(db.users.aggregate([
+        {"$match": {"last_login": {"$type": "date", "$lte": now},
+                    "email": {"$type": "string", "$ne": ""}, "is_deleted": {"$ne": True}}},
+        {"$project": {"email": 1, "name": 1, "last_login": 1}},
+        {"$facet": facets},
+    ]))
+    return {
+        "measured_at": _iso(now),
+        "accounts": {key: report[key][0]["n"] if report[key] else 0 for key in windows},
+        "latest": [{"email": row["email"], "name": row.get("name"),
+                    "last_login": _iso(row["last_login"])} for row in report["latest"]],
+    }
+
+
 # Stats
 # ---------------------------------------------------------------------------
 @admin_bp.route("/stats", methods=["GET"])
@@ -305,7 +330,7 @@ def stats():
     legacy_gen = _safe(lambda: db.tailoring_records.count_documents(
         {"versions.files.pdf.s3_key": {"$exists": True}}))
     total_parsed = _safe(lambda: db.resume_assets.count_documents(
-        {"owner_type": "user", "parse_status": "parsed"})) or total_base
+        {"owner_type": "user", "parse_status": "parsed"}))
 
     sessions = {"deleted": {"$ne": True}, "source": {"$ne": "pipeline_stub"}}
     total_tailoring = _safe(lambda: db.tailoring_records.count_documents(sessions))
@@ -326,6 +351,7 @@ def stats():
 
     return jsonify({
         "total_users": total_users,
+        "sign_ins": _safe(lambda: _sign_ins(db, now), default=None),
         "users_7d": users_7d,
         "users_30d": users_30d,
         "total_parsed_resumes": total_parsed,
