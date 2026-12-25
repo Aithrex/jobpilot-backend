@@ -258,17 +258,35 @@ def title_phrases(titles: Iterable[str], cap: int = 40) -> List[str]:
     return out
 
 
-def title_pattern(titles: Iterable[str], *, cap: int = 40) -> str:
-    """One case-insensitive regex matching any of `title_phrases`, words in
+def title_patterns(titles: Iterable[str], *, cap: int = 40) -> List[str]:
+    """Bounded regexes matching any of `title_phrases`, words in
     order with punctuation or a seniority word between them ("Data Engineer",
     "Sr. Data Engineer II", "Data - Engineer"), never inside another word."""
-    phrases = title_phrases(titles, cap=cap)
-    if not phrases:
-        return ""
+    from services.job_inventory_service import MAX_TITLE_PATTERN
     gap = (r"[^a-z0-9+#]+(?:(?:sr|senior|jr|junior|lead|principal|staff|[1-4]|i{1,3}|iv)"
            r"\.?[^a-z0-9+#]+)?")
-    body = "|".join(gap.join(re.escape(w) for w in p.split()) for p in phrases)
-    return r"(?<![a-z0-9])(?:" + body + r")(?![a-z0-9])"
+    # The gaps can make 40 saved titles plus 12 targets exceed one Mongo
+    # regex. Split only between complete phrases, never inside a regex.
+    start, end = r"(?<![a-z0-9])(?:", r")(?![a-z0-9])"
+    patterns = []
+    body = ""
+    for phrase in title_phrases(titles, cap=cap):
+        term = gap.join(re.escape(word) for word in phrase.split())
+        if len(start + term + end) > MAX_TITLE_PATTERN:
+            # An oversized legacy value must not break other valid titles.
+            continue
+        if body and len(start + body + "|" + term + end) > MAX_TITLE_PATTERN:
+            patterns.append(start + body + end)
+            body = ""
+        body = body + "|" + term if body else term
+    if body:
+        patterns.append(start + body + end)
+    return patterns
+
+
+def title_pattern(titles: Iterable[str], *, cap: int = 40) -> str:
+    """The same alternatives for the in-process family check."""
+    return "|".join(title_patterns(titles, cap=cap))
 
 
 def _title_slice(docs: List[Dict[str, Any]], titles: List[str], families: List[str],
@@ -295,7 +313,7 @@ def _title_slice(docs: List[Dict[str, Any]], titles: List[str], families: List[s
         from services import experience_view
         from services import job_inventory_service as inv
         from services.experience_view import _VIEW_OF_BAND
-        pattern = title_pattern(titles)
+        pattern = title_patterns(titles)
         dated = [d["posted_at"] for d in docs if isinstance(d.get("posted_at"), datetime)]
         if not pattern or not dated:
             return []
@@ -318,6 +336,9 @@ def _neighbor_titles(families: Iterable[str]) -> str:
     from services import fit_score
     wanted = set(families)
     patterns = []
+    if "medical_coding" in wanted:
+        patterns.extend(re.escape(t) for t in fit_score.ROLE_FAMILIES["medical_coding"])
+        patterns.append(r"coder\s*[-,:/]\s*(?:inpatient|outpatient)")
     if "retail" in wanted:
         patterns.append(r"(?:grocery|dairy|bakery|frozen|produce|meat|deli|delicatessen|courtesy|"
                         r"floral|pay station|fresh) clerk|floral designer|stock assistant manager")
@@ -400,7 +421,15 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     limit = 2 * (CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE)
     own = read(role_families=families, limit=limit)
     targets = []
-    pattern = title_pattern(titles, cap=52)
+    pattern = title_patterns(titles, cap=52)
+    if families == ["medical_coding"]:
+        # Newly classified occupations have few indexed rows. Combine exact
+        # and alternative titles into one bounded read across legacy buckets.
+        # Broader profiles retain independent budgets below.
+        choices = [_neighbor_titles(families), *pattern]
+        combined = "|".join(choices)
+        return own, read(title_pattern=combined if len(combined) <= inv.MAX_TITLE_PATTERN else choices,
+                         limit=TITLE_SLICE)
     if pattern:
         targets = read(exclude_families=families, title_pattern=pattern, limit=TITLE_SLICE)
         undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
@@ -1370,6 +1399,16 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # for both families now, and `fit_score` still decides the ordering.
     families = _role_families(titles, skills,
                               sorted(_resume_families(profile)))
+    # Health data titles can otherwise bring every general business analyst
+    # into a specialist search. Preserve broader explicit targets and mixed CVs.
+    from services import fit_score
+    clinical = bool(all_geos and user_email and profile and
+                    _resume_families(profile) == {"medical_coding"} and
+                    "medical_coding" in families and set(families) <= {"medical_coding", "data_analysis"} and
+                    all(re.search(r"\b(?:health|healthcare|clinical|ehr)\b", t, re.I)
+                        for t in titles if fit_score.classify_role(t) == "data_analysis"))
+    if clinical:
+        families = ["medical_coding"]
     try:
         docs = inv.find_active_fresh(
             source=None if source == SOURCE_CAREER else source,
@@ -1512,7 +1551,8 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # the policy: a warm slice the user's policy narrows is served short and
     # honest (`policy.excluded_counts`), never handed to the live crawl to
     # find more of what the user excluded.
-    if not has_muse_result and len([r for r in rows if r.get("geo_us", True)]) + policy_dropped < MIN_ROWS:
+    if (not (clinical and rows) and not has_muse_result
+            and sum(bool(r.get("geo_us", True)) for r in rows) + policy_dropped < MIN_ROWS):
         logger.info("inventory_feed: %s slice too thin (%d < %d) - deferring to crawl",
                     source, len(rows) + policy_dropped, MIN_ROWS)
         return None
@@ -1529,10 +1569,16 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         from services import fit_score
         allowed = set(families)
         outside = {d["job_id"] for d in title_extra if d.get("role_family") not in allowed}
-        pattern = title_pattern(titles, cap=52) if personalized and outside else ""
+        pattern = title_pattern(titles, cap=52) if personalized and (clinical or outside) else ""
         preferred = re.compile(pattern, re.I) if pattern else None
 
         def _in_family(row: Dict[str, Any]) -> bool:
+            if clinical:
+                title = row.get("title") or ""
+                family = fit_score.classify_role(title)
+                if family == "medical_coding":
+                    return True
+                return bool(preferred and preferred.search(title) and _supported_match(row))
             if row.get("duty_match"):
                 return (personalized and _supported_match(row, require_alignment=True)
                         and row.get("match_score", 0) >= 65)

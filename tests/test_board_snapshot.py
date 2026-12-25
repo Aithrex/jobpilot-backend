@@ -199,6 +199,8 @@ class TestRefresh:
         assert sorted(c[1] for c in calls) == ["career_pages", "mnc_jobs", "workday_jobs"]
         assert all(c[0] == USER and c[2] == bs.BOARD_FOR_YOU and c[3] is False for c in calls)
         assert bs.load(_payload(), now=datetime.now(timezone.utc))["fresh"] is True
+        snap = current_db()[bs.SNAPSHOTS].find_one({"source": "careers", "user_email": USER})
+        assert snap["delivery"]["priority"] == "zero"
 
     def test_inactive_users_are_left_alone(self, monkeypatch):
         monkeypatch.setattr(rs, "run_board_source", lambda *a, **k: pytest.fail("built"))

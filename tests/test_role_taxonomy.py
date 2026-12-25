@@ -145,7 +145,8 @@ def test_writer_and_reader_share_the_taxonomy():
 
 def test_hardware_engineering_is_a_real_family():
     assert "hardware_engineering" in fs.ROLE_FAMILIES
-    assert len(fs.ROLE_FAMILIES) == 32
+    assert "medical_coding" in fs.ROLE_FAMILIES
+    assert len(fs.ROLE_FAMILIES) == 33
 
 
 def test_body_fallback_window_covers_the_requirements_section():

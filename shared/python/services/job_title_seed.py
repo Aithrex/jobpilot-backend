@@ -227,7 +227,7 @@ def _discipline_role_names(titles: Sequence[Any], degrees: Sequence[Any]) -> Lis
 #: power graduate "Backend Engineer", "Software Development Engineer" and
 #: IT-support titles (reported 2026-10-21). Bumped whenever a stored bundle
 #: could be wrong for a domain it now handles.
-TITLE_SUGGESTION_VERSION = "suggest-2.0"
+TITLE_SUGGESTION_VERSION = "suggest-2.1"
 
 #: Role names an engineering DISCIPLINE is actually posted under, beyond the
 #: one or two `_DISCIPLINE_ROLE_NAMES` lead with. Every entry is a literal
@@ -328,6 +328,16 @@ def domain_title_plan(titles: Sequence[Any], degrees: Sequence[Any] = (),
     degs = [str(d or "") for d in (degrees or [])]
     software = (any(_is_software_title(t) for t in held + wanted)
                 or any(_SOFTWARE_DEGREE.search(d) for d in degs))
+    from services import fit_score
+    if not software and any(fit_score.classify_role(t) == "medical_coding" for t in held + wanted):
+        return {"discipline": "medical_coding", "software": False, "titles": [
+            "Medical Coder", "Inpatient Coder", "Outpatient Coder", "Coding Specialist",
+            "Medical Coding Analyst", "Coding Auditor", "DRG Validator", "DRG Reviewer",
+            "DRG Validation Auditor", "Coding Compliance Auditor", "Coding Quality Analyst",
+            "Coding Data Quality Auditor", "Risk Adjustment Coder", "HCC Coder", "HIM Coder",
+            "Medical Records Coder", "Professional Fee Coder", "Inpatient Coding Specialist",
+            "Clinical Documentation Integrity Specialist", "Clinical Documentation Improvement Specialist",
+        ]}
     names = _discipline_role_names(held + wanted, degs)
     discipline = next((_DISCIPLINE_OF_NAME[n] for n in names
                        if n in _DISCIPLINE_OF_NAME), None)
@@ -937,7 +947,8 @@ def search_titles_view(user_email: str, assets: List[Dict[str, Any]],
         if isinstance(raw, list):
             synth = [str(t).strip() for t in raw if str(t).strip()][:TITLE_CAP]
     degrees = degrees_from_assets(assets)
-    plan = domain_title_plan(resume_titles, degrees, _declared_targets(user_email))
+    declared = _declared_targets(user_email)
+    plan = domain_title_plan(resume_titles, degrees, declared)
     # A stored synth from the software-only suggester carries software and
     # IT-support titles for an electrical graduate. Folded into the search it
     # did worse than add noise: ONE software title flips
@@ -947,8 +958,12 @@ def search_titles_view(user_email: str, assets: List[Dict[str, Any]],
     off = off_domain_titles(list(synth) + list(stale) + list(_ALWAYS_MATCHABLE), plan)
     off_keys = {t.lower() for t in off}
     synth = [t for t in synth if t.lower() not in off_keys]
-    match = match_titles_for(user_email, resume_titles + synth, degrees=degrees)
-    if plan.get("discipline"):
+    if plan.get("discipline") == "medical_coding":
+        # A generated generic analyst keyword must not replace the occupation.
+        match = list(dict.fromkeys(declared + plan["titles"]))[:TITLE_CAP]
+    else:
+        match = match_titles_for(user_email, resume_titles + synth, degrees=degrees)
+    if plan.get("discipline") and plan["discipline"] != "medical_coding":
         # A discipline search keeps NO software / IT title, the software floor
         # included: one of them adds its whole family to retrieval
         # (`inventory_feed._role_families`), which is how an electrical user's
