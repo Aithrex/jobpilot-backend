@@ -249,7 +249,7 @@ def _unpack(data: bytes) -> Dict[str, Any]:
 
 
 def save(email: str, key: str, sig: str, result: Dict[str, Any], *,
-         built_by: str, seconds: Optional[float] = None) -> None:
+         built_by: str, seconds: Optional[float] = None) -> Optional[tuple[datetime, Optional[int]]]:
     """Store one built tab. Sized like a poll response, so a stored board can
     always be served."""
     if key not in SOURCES or not isinstance(result, dict):
@@ -259,18 +259,24 @@ def save(email: str, key: str, sig: str, result: Dict[str, Any], *,
     _ensure_indexes(db)
     result = fit_feed_result(result)
     now = _now()
-    db[SNAPSHOTS].update_one(
-        {"_id": f"{email}|{key}"},
-        {"$set": {
-            "user_email": email, "source": key, "sig": sig,
-            "score_version": fit_score.FIT_SCORE_VERSION,
-            "result": result, "packed": _pack(result, now),
-            "built_at": now, "built_by": built_by,
-            "build_seconds": round(seconds, 2) if seconds is not None else None,
-            "expire_at": now + timedelta(days=KEEP_DAYS),
-        }},
-        upsert=True,
-    )
+    selector = {"_id": f"{email}|{key}"}
+    update = {"$set": {
+        "user_email": email, "source": key, "sig": sig,
+        "score_version": fit_score.FIT_SCORE_VERSION,
+        "result": result, "packed": _pack(result, now),
+        "built_at": now, "built_by": built_by,
+        "build_seconds": round(seconds, 2) if seconds is not None else None,
+        "expire_at": now + timedelta(days=KEEP_DAYS),
+    }}
+    if key == "careers":
+        # Never associate a previous measurement with new or partial results.
+        update["$unset"] = {"delivery": ""}
+        old = db[SNAPSHOTS].find_one_and_update(
+            selector, update, upsert=True, projection={"sig": 1, "delivery.jobs_7d": 1}) or {}
+        previous = (old.get("delivery") or {}).get("jobs_7d") if old.get("sig") == sig else None
+        return now, previous
+    db[SNAPSHOTS].update_one(selector, update, upsert=True)
+    return None
 
 
 def save_from_scan(payload: Dict[str, Any], job_type: str, result: Any) -> bool:
@@ -381,6 +387,7 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
     payload = dict(params, user_email=email, board=BOARD_FOR_YOU, force_refresh=False)
     report: Dict[str, Any] = {}
     inventory_tabs = {}
+    measurement = None
     build_seconds = 0.0
     for key, job_type in SOURCES.items():
         started = time.monotonic()
@@ -393,7 +400,9 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
             continue
         took = time.monotonic() - started
         if isinstance(result, dict) and result.get("ok") is not False:
-            save(email, key, sig, result, built_by="refresh", seconds=took)
+            saved = save(email, key, sig, result, built_by="refresh", seconds=took)
+            if key == "careers":
+                measurement = saved
             report[key] = len(result.get("jobs") or [])
             if key in {"careers", "workday"}:
                 inventory_tabs[key] = result.get("jobs") or []
@@ -408,7 +417,7 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
             report[key] = "empty"
     try:
         from services import discovery_health
-        discovery_health.review_board(_db(), email, sig, params, inventory_tabs, build_seconds)
+        discovery_health.review_board(_db(), email, sig, params, inventory_tabs, build_seconds, measurement)
     except Exception as exc:
         logger.warning("board delivery audit unavailable error=%s", type(exc).__name__)
     return report
@@ -468,7 +477,7 @@ def _refresh_evidence(db, now, deadline):
                           r"systems?|infrastructure|triage) engineer\b", re.I)
     clinical = re.compile(r"\b(?:coder|coding (?:specialist|coordinator|auditor|compliance|quality|data)|"
                           r"(?:medical|inpatient|outpatient|risk adjustment|professional) coding|"
-                          r"drg (?:reviewer|validator)|clinical documentation)\b", re.I)
+                          r"drg (?:reviewer|validator)|(?:risk adjustment|hcc) auditor|clinical documentation)\b", re.I)
     urgent, thin_rows, related, clinical_ids = {}, {}, {}, {}
     projection = {"result.jobs." + key: 1 for key in
                   ("job_id", "title", "fit.hard_constraints.type", "fit.hard_constraints.status")}
@@ -500,23 +509,25 @@ def _refresh_evidence(db, now, deadline):
     # requirements for the entire inventory.
     upgrade = {
         "requirements.extractor_version": {"$lte": inv.EXTRACTOR_VERSION},
-        "requirements.score_version": {"$nin": ["fit-v2.27", fit_score.FIT_SCORE_VERSION]},
+        "requirements.score_version": {"$nin": ["fit-v2.27", "fit-v2.28", fit_score.FIT_SCORE_VERSION]},
     }
     # Give undated listings and stale interdisciplinary roles an independent
     # chance before a high-volume recent family fills every slot.
     batches = [
         # Coding roles span many legacy families. Reuse the unique job id index.
-        {**upgrade, **month, "job_id": {"$in": list(clinical_ids)[:500]},
+        {**upgrade, **month, "requirements.score_version": {"$ne": fit_score.FIT_SCORE_VERSION},
+         "job_id": {"$in": list(clinical_ids)[:500]},
          "title_raw": {"$regex": clinical.pattern, "$options": "i"}},
         # A role lost to an incorrect senior level can be absent from every board.
         {**upgrade, "posted_at": {"$gte": now - timedelta(days=8)},
          "role_family": "hardware_engineering",
          "title_raw": {"$regex": r"\bengineer (?:i\s*/\s*ii|\(entry[ ,/-]+(?:staff|senior)|"
                                  r"associate\s*[-–]\s*principal)\b", "$options": "i"}},
-        # A bare coder may not have passed the old clinical evidence gate.
-        {**upgrade, "posted_at": {"$gte": now - timedelta(days=8)},
+        # These titles can be absent from every snapshot until the worker
+        # rechecks clinical evidence and credential requirements.
+        {**upgrade, **month, "requirements.score_version": {"$ne": fit_score.FIT_SCORE_VERSION},
          "role_family": {"$in": ["accounting", "legal", "physician"]},
-         "title_raw": {"$regex": r"^coder\b", "$options": "i"}},
+         "title_raw": {"$regex": r"(?:^coder\b|\b(?:risk adjustment|hcc) auditor\b)", "$options": "i"}},
         {**upgrade, "posted_at": {"$gte": now - timedelta(days=8)},
          "role_family": "software_engineering",
          "title_raw": {"$regex": r"^distribution (?:planning )?engineer \(entry\b", "$options": "i"}},
@@ -614,6 +625,10 @@ def refresh_due(*, budget_seconds: float = 540.0,
     cutoff = now - timedelta(days=ACTIVE_DAYS)
     try:
         from services import discovery_health
+        discovery_health.review_domains(db, now)
+    except Exception as exc:
+        logger.warning("domain review unavailable error=%s", type(exc).__name__)
+    try:
         discovery_health.review_catalog(db, now)
     except Exception as exc:
         logger.warning("catalog review unavailable error=%s", type(exc).__name__)

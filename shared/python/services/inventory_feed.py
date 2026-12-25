@@ -331,17 +331,23 @@ def _title_slice(docs: List[Dict[str, Any]], titles: List[str], families: List[s
         return []
 
 
+_AMBIGUOUS_CODING_TITLE = re.compile(
+    r"^(?:(?:senior|sr\.?|lead|junior|jr\.?)\s+)?"
+    r"(?:coder|professional coder|coding integrity specialist|cdi reviewer)\b", re.I)
+
+
 def _neighbor_titles(families: Iterable[str]) -> str:
     """Bounded extra title search while stored family indexes catch up."""
     from services import fit_score
     wanted = set(families)
     patterns = []
     if "medical_coding" in wanted:
-        patterns.extend(re.escape(t) for t in fit_score.ROLE_FAMILIES["medical_coding"])
+        patterns.extend(re.escape(t).replace(r"\ ", "[ -]") for t in fit_score.ROLE_FAMILIES["medical_coding"])
+        patterns.append(fit_score.CLINICAL_AUDITOR.pattern)
         patterns.append(r"coder\s*[-,:/]\s*(?:inpatient|outpatient)")
         # Some hospitals use only the occupation and a grade or department.
         # A candidate still needs evidence in the description below.
-        patterns.append(r"^coder")
+        patterns.append(_AMBIGUOUS_CODING_TITLE.pattern)
     if "retail" in wanted:
         patterns.append(r"(?:grocery|dairy|bakery|frozen|produce|meat|deli|delicatessen|courtesy|"
                         r"floral|pay station|fresh) clerk|floral designer|stock assistant manager")
@@ -382,7 +388,7 @@ def _physical_duties(title: str, requirements: Dict[str, Any]) -> bool:
 
 def _clinical_coder(title: str, requirements: Dict[str, Any]) -> bool:
     """A short 'Coder' title alone cannot disambiguate software and healthcare."""
-    if not re.match(r"^coder\b", title.strip(), re.I):
+    if not _AMBIGUOUS_CODING_TITLE.match(title.strip()):
         return False
     if "healthcare" not in (requirements.get("industries") or []):
         return False

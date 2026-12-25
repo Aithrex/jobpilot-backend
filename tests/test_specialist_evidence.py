@@ -108,13 +108,14 @@ def test_refresh_rereads_only_selected_specialties_with_stale_scoring(monkeypatc
                             {"title": "Coder - Outpatient", "job_id": "3"}]}})
     for i, title in enumerate(["Hospital Coder", "Distribution Engineer (Entry, Staff, or Senior)",
                                "HR Generalist", "Coder - Outpatient", "Medical Coding Auditor",
-                               "Coder II", "Distribution Planning Engineer (Entry, Staff, Senior)"]):
+                               "Coder II", "Distribution Planning Engineer (Entry, Staff, Senior)",
+                               "Coder Abstractor", "Associate, Risk Adjustment Auditor", "Internal Auditor"]):
         mock_db.job_postings.insert_one({
             "job_id": str(i), "role_family": {1: "hardware_engineering", 6: "software_engineering"}.get(i, "accounting"),
             "title_raw": title, "status": inv.STATUS_ACTIVE, "source": "workday", "source_job_id": str(i),
             "body_state": worker.BODY_FULL, "content_hash": "a" * 64,
-            "locations": [{"country_code": "US"}], "posted_at": now - timedelta(days=12 if i == 4 else 4),
+            "locations": [{"country_code": "US"}], "posted_at": now - timedelta(days=12 if i >= 7 or i == 4 else 4),
             "requirements": {"extractor_version": inv.EXTRACTOR_VERSION,
                              "score_version": f.FIT_SCORE_VERSION if i == 3 else "fit-v2.26"}})
     board_snapshot._refresh_evidence(mock_db, now, time.monotonic() + 6)
-    assert Counter(parsed) == Counter(["0", "1", "5", "6"])
+    assert Counter(parsed) == Counter(["0", "1", "5", "6", "7", "8"])

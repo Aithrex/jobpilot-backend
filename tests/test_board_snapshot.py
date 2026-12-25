@@ -341,3 +341,11 @@ class TestNewSinceLastVisit:
     def test_unknown_user_is_none(self):
         assert bs.seen_through("") is None
         assert bs.seen_through("nobody@example.com") is None
+
+
+def test_new_scan_clears_old_delivery_even_if_a_tab_fails():
+    db = current_db()
+    bs.save(USER, "careers", "old", _result(), built_by="refresh")
+    db[bs.SNAPSHOTS].update_one({"source": "careers"}, {"$set": {"delivery": {"jobs_7d": 15}}})
+    bs.save(USER, "careers", "new", _result(), built_by="scan")
+    assert "delivery" not in db[bs.SNAPSHOTS].find_one({"source": "careers"})
