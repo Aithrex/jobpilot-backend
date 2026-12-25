@@ -3468,6 +3468,19 @@ def _resume_taxonomy(titles: Sequence[Any], skills: Sequence[Any],
                 "non_tech_domain": None, "classification_confidence": 0.0}
 
 
+@lru_cache(maxsize=12288)
+def _inventory_occupation(title, skills, specialty):
+    """Only the occupation fields of a public, bodyless inventory posting.
+
+    These are the inputs classify uses for the occupation. Years, seniority,
+    profile evidence, eligibility and the final score are never cached here.
+    """
+    from services import tech_taxonomy as tx
+    got = tx.classify(title, skills=skills, requirements={"engineering_specialty": specialty},
+                      _occupation_only=True)
+    return tuple(got.role_families), tuple(got.role_specialties), got.tech_scope, got.taxonomy_version
+
+
 def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
                  job_title: str = "") -> Dict[str, Any]:
     """The job's families/specialties, preferring the value stored at ingest.
@@ -3487,12 +3500,18 @@ def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
                 "source": "stored"}
     try:
         from services import tech_taxonomy as tx
-        got = tx.classify(
-            job_title or (job or {}).get("title") or "",
-            description=str((job or {}).get("description")
-                            or (job or {}).get("jd_text") or "")[:8000],
-            skills=(reqs.get("required_skills") or []) + (reqs.get("preferred_skills") or []),
-            requirements=reqs)
+        posting = job or {}
+        title = job_title or posting.get("title") or ""
+        description = str(posting.get("description") or posting.get("jd_text") or "")[:8000]
+        skills = (reqs.get("required_skills") or []) + (reqs.get("preferred_skills") or [])
+        specialty = reqs.get("engineering_specialty") or ""
+        if (posting.get("_inventory") and not description and isinstance(title, str)
+                and len(title) <= 240 and isinstance(specialty, str) and len(specialty) <= 60
+                and len(skills) <= 48 and all(isinstance(s, str) and len(s) <= 80 for s in skills)):
+            families, specialties, scope, version = _inventory_occupation(title, tuple(skills), specialty)
+            return {"role_families": list(families), "role_specialties": list(specialties),
+                    "tech_scope": scope, "taxonomy_version": version, "source": "derived"}
+        got = tx.classify(title, description=description, skills=skills, requirements=reqs)
         return {"role_families": list(got.role_families),
                 "role_specialties": list(got.role_specialties),
                 "tech_scope": got.tech_scope,

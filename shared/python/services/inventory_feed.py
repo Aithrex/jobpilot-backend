@@ -996,7 +996,7 @@ def _score_rows(rows: List[Dict[str, Any]], user_email: str,
         verdict = fit_score.score_one_best(
             matched or profiles, jd_text="", title=row.get("title") or "",
             location=row.get("location") or "",
-            job={"requirements": row.get("_requirements")},
+            job={"requirements": row.get("_requirements"), "_inventory": True},
         )
         if verdict is None:
             row["match_score"] = 0
