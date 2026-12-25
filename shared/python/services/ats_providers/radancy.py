@@ -150,6 +150,10 @@ class RadancyProvider(AtsProvider):
                                            vendor=self.vendor)
             if self.policy.is_challenge(status):
                 raise ChallengeError(self.vendor, status)
+            if ctx.options.get("strict_listing") and (
+                    status != 200 or not isinstance(payload, dict)
+                    or not isinstance(payload.get("jobs"), list)):
+                raise ConnectionError("Radancy listing unavailable")
             if status != 200 or not isinstance(payload, dict):
                 if page > 1:
                     ctx.listing_truncated = True

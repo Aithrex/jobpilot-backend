@@ -37,6 +37,13 @@ def test_reach_tracks_openings_and_missing_evidence():
     assert info["jobs_7d"] == 2 and info["employers_7d"] == 1
     assert info["unmatched_phrases"] == 1 and info["duplicate_ids"] == 1
     assert info["missing_links"] == 1 and info["priority"] == "thin"
+    assert info["outside_us"] == info["level_filtered"] == info["sponsor_refusal"] == 1
+    assert info["unsupported"] == 1
+    assert info["review"] == "eligibility_or_preferences"
+    weak = health.reach([dict(row, match_score=52)], [], [])
+    assert weak["review"] == "match_evidence" and weak["low_score"] == 1
+    assert health.reach([dict(row, days_ago=8)], [], [])["review"] == "fresh_supply"
+    assert health.reach([], [], [])["review"] == "retrieval_or_supply"
     assert health.reach([], [], [])["priority"] == "zero"
     assert health.reach([dict(row, days_ago=None, first_seen_days_ago=1)], [], [])["undated"] == 1
 

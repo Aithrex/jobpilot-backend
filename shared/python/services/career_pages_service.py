@@ -707,18 +707,25 @@ def _fetch_radancy(c: Dict[str, str], terms: List[str]) -> List[Dict[str, Any]]:
                         site="", host=host)
     out: List[Dict[str, Any]] = []
     seen: set = set()
+    # One paced session and deadline per host, even with multiple keywords.
+    ctx = simple_context(budget_seconds=REQUEST_TIMEOUT * 2, retries=1,
+                         connect_timeout=1.5, options={"strict_listing": True})
     for term in (terms or [""])[:3]:
-        ctx = simple_context(budget_seconds=REQUEST_TIMEOUT * 3,
-                             options={"keyword": term})
+        ctx.options["keyword"] = term
         try:
+            if ctx.should_stop():
+                raise TimeoutError("Radancy search budget exhausted")
             for job in provider.list_jobs(endpoint, ctx):
                 if job.source_job_id in seen:
                     continue
                 seen.add(job.source_job_id)
                 out.append(_row(c, job.source_job_id, job.title, job.apply_url,
                                 job.posted_at, job.location))
-        except Exception:                      # one vendor must not fail a tab
-            continue
+        except Exception as exc:
+            if not out:
+                raise  # company dispatcher records a failed source, not an empty board
+            logger.warning("radancy partial listing host=%s error=%s", host, type(exc).__name__)
+            break
     return out
 
 
@@ -1062,7 +1069,7 @@ def _cache_key(rows: List[Dict[str, str]], terms: List[str], us_only: bool) -> s
     return hashlib.sha256(basis.encode()).hexdigest()
 
 
-def _read_cache(coll, key: str) -> Optional[List[Dict[str, Any]]]:
+def _read_cache(coll, key: str, *, metadata=None) -> Optional[List[Dict[str, Any]]]:
     if coll is None:
         return None
     try:
@@ -1073,20 +1080,26 @@ def _read_cache(coll, key: str) -> Optional[List[Dict[str, Any]]]:
                - doc["cached_at"].replace(tzinfo=timezone.utc)).total_seconds()
         if age > CACHE_FRESH_SECONDS:
             return None
+        if metadata is not None:
+            metadata.update({k: doc[k] for k in ("cached_at", "attempted_at", "failed_sources")
+                             if k in doc})
         return doc.get("jobs") or []
     except Exception:
         return None
 
 
-def _write_cache(coll, key: str, jobs: List[Dict[str, Any]]) -> None:
+def _write_cache(coll, key: str, jobs: List[Dict[str, Any]], *, metadata=None) -> None:
     if coll is None:
         return
     try:
-        coll.update_one(
-            {"cache_key": key},
-            {"$set": {"cache_key": key, "jobs": jobs,
-                      "cached_at": datetime.now(timezone.utc)}},
-            upsert=True)
+        match = {"cache_key": key}
+        if metadata and "cached_at" in metadata:
+            # A partial retry must never overwrite a newer full refresh.
+            match["cached_at"] = metadata["cached_at"]
+        coll.update_one(match, {"$set": {
+            "cache_key": key, "jobs": jobs, "cached_at": datetime.now(timezone.utc),
+            **(metadata or {}),
+        }}, upsert="cached_at" not in match)
     except Exception as e:
         logger.warning("career-pages: cache write failed: %s", e)
 

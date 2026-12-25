@@ -436,6 +436,111 @@ def patched_pipeline(monkeypatch, mock_db):
     return mock_db
 
 
+@pytest.mark.parametrize("failure", [(None, None), (500, {}), (200, {}), (429, None)])
+def test_unavailable_radancy_stops_after_one_attempt(monkeypatch, failure):
+    from services.ats_providers import http
+
+    calls = []
+    settings = []
+    real = http.simple_context
+
+    def context(**kwargs):
+        settings.append(kwargs)
+        ctx = real(**kwargs)
+        ctx.get_json = lambda *a, **kw: calls.append(kw["params"]) or failure
+        return ctx
+
+    monkeypatch.setattr(http, "simple_context", context)
+    from services.ats_providers.radancy import ChallengeError
+    with pytest.raises((ConnectionError, ChallengeError)):
+        cps._fetch_radancy({"host": "careers.amd.com"}, ["power", "systems", "chip"])
+    assert len(calls) == 1
+    assert settings[0]["retries"] == 1
+    assert settings[0]["connect_timeout"] <= 2
+
+
+def test_radancy_continues_on_empty_and_keeps_partial_results(monkeypatch):
+    from services.ats_providers import http
+
+    ctx = http.simple_context(options={"strict_listing": True})
+    pages = iter([(200, {"jobs": []}),
+                  (200, {"jobs": [{"data": {"req_id": "x", "title": "Systems Engineer"}}]}),
+                  (None, None)])
+    seen = []
+
+    def get(*a, **kw):
+        seen.append(kw["params"]["keywords"])
+        return next(pages)
+
+    ctx.get_json = get
+    monkeypatch.setattr(http, "simple_context", lambda **kw: ctx)
+    rows = cps._fetch_radancy({"host": "careers.amd.com", "slug": "amd",
+                               "ats": "radancy", "display_name": "AMD"},
+                              ["power", "systems", "chip"])
+    assert seen == ["power", "systems", "chip"]
+    assert [j["job_id"] for j in rows] == ["radancy:amd:x"]
+
+
+def test_retry_only_failed_free_sources_without_renewing_cache(patched_pipeline, monkeypatch):
+    calls = []
+
+    def enterprise(row, terms):
+        calls.append(row["slug"])
+        if calls.count("amd") == 1:
+            raise ConnectionError("private-query")
+        return [_job("amd", "z1", "Software Engineer")]
+
+    def paid(row, terms):
+        calls.append(row["slug"])
+        raise ValueError("private-query")
+
+    monkeypatch.setattr(mnc, "_fetch_enterprise", enterprise)
+    monkeypatch.setattr(mnc, "_fetch_aggregator", paid)
+    payload = {"companies": ["airbnb", "amd", "meta"], "titles": ["Software Engineer"]}
+    first = mnc.run_mnc_search(payload)
+    second = mnc.run_mnc_search(payload)
+    assert second["cache_hit"]
+    assert sorted(calls) == ["amd", "meta"]
+    for result in (first, second):
+        assert result["diagnostics"]["failed_sources"] == {"amd": "ConnectionError", "meta": "ValueError"}
+        assert result["diagnostics"]["task_errors"] == 2
+    coll = patched_pipeline[mnc.CACHE_COLLECTION]
+    old = datetime.now(timezone.utc) - timedelta(minutes=20)
+    coll.update_one({}, {"$set": {"cached_at": old, "attempted_at": old}})
+    stamp = coll.find_one()["cached_at"]
+    monkeypatch.setattr(mnc, "_fetch_board", lambda *args: pytest.fail("healthy source repeated"))
+    third = mnc.run_mnc_search(payload)
+    assert sorted(calls) == ["amd", "amd", "meta"]
+    assert third["diagnostics"]["failed_sources"] == {"meta": "ValueError"}
+    assert {j["tenant"] for j in third["jobs"]} == {"airbnb", "amd"}
+    assert coll.find_one()["cached_at"] == stamp
+    assert "private-query" not in str(coll.find_one())
+
+
+def test_fetch_timeout_limits_connect_only(monkeypatch):
+    from services.ats_providers import http
+
+    observed = []
+
+    def unreachable(self, *a, **kw):
+        observed.append(kw["timeout"])
+        raise requests.ConnectTimeout()
+
+    monkeypatch.setattr(http.web_bot_auth.BotSession, "get", unreachable)
+    ctx = http.simple_context(connect_timeout=1.5, retries=1)
+    ctx.get_json("https://careers.amd.com/api/jobs", timeout=9, vendor="radancy")
+    assert observed == [(1.5, 9.0)]
+
+
+def test_search_cache_preserves_order_and_full_skill_filter():
+    titles = ["engineer", "developer"]
+    skills = ["python", "aws", "typescript", "java", "pandas"]
+    key = mnc._cache_key([], titles, skills, True)
+    assert key != mnc._cache_key([], titles[::-1], skills, True)
+    assert key != mnc._cache_key([], titles, skills + ["sql"], True)
+    assert key != mnc._cache_key([], titles, skills, False)
+
+
 def test_run_mnc_search_scores_filters_and_ranks(patched_pipeline):
     partials = []
     result = mnc.run_mnc_search(

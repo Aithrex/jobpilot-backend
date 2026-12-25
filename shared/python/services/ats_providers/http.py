@@ -237,6 +237,7 @@ def make_fetchers(
     deadline: float = float("inf"),
     stop: Optional[Any] = None,
     retries: int = 2,
+    connect_timeout: Optional[float] = None,
     retry_base: float = 0.4,
     requests_module: Any = None,
     follow_redirects: bool = True,
@@ -348,6 +349,10 @@ def make_fetchers(
             if remaining <= 0.5:
                 return _refused()
             eff_timeout = max(0.5, min(float(timeout), remaining))
+            # requests applies the connect timeout to each resolved address.
+            # Keep the normal read allowance for healthy, slower pages.
+            request_timeout = (eff_timeout if connect_timeout is None else
+                               (min(connect_timeout, eff_timeout), eff_timeout))
 
             sem = session.semaphore(key, policy.max_concurrency)
             acquired = sem.acquire(timeout=max(0.1, min(5.0, remaining)))
@@ -358,10 +363,10 @@ def make_fetchers(
                 if method == "POST":
                     resp = req.post(url, params=params, json=json_body,
                                     data=form_body, headers=headers,
-                                    timeout=eff_timeout, **redirect_options)
+                                    timeout=request_timeout, **redirect_options)
                 else:
                     resp = req.get(url, params=params, headers=headers,
-                                   timeout=eff_timeout, **redirect_options)
+                                   timeout=request_timeout, **redirect_options)
             except Exception as exc:
                 session.note_failure(key)
                 logger.debug("ats http: %s %s network %s", method, key,
@@ -440,6 +445,8 @@ def make_fetchers(
 
 
 def simple_context(*, budget_seconds: float = 120.0,
+                   retries: int = 2,
+                   connect_timeout: Optional[float] = None,
                    cutoff_iso: Optional[str] = None,
                    options: Optional[Dict[str, Any]] = None,
                    guard: Guard = _noop_guard,
@@ -456,7 +463,8 @@ def simple_context(*, budget_seconds: float = 120.0,
     sess = session or PacedSession(global_rate=global_rate)
     deadline = time.monotonic() + max(1.0, float(budget_seconds))
     get_json, get_text, post_json = make_fetchers(
-        sess, guard=guard, deadline=deadline)
+        sess, guard=guard, deadline=deadline, retries=retries,
+        connect_timeout=connect_timeout)
     ctx = FetchContext(get_json=get_json, get_text=get_text,
                        post_json=post_json, deadline=deadline,
                        cutoff_iso=cutoff_iso,

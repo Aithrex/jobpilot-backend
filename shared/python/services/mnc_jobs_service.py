@@ -83,7 +83,8 @@ TOTAL_TERMS_CAP = 6
 WORKDAY_TERM_CAP = 3      # per-term fan-in, like the enterprise fetchers
 AGGREGATOR_TERM_CAP = 2   # JSearch calls cost RapidAPI credits — keep tight
 WORKDAY_PER_TERM_LIMIT = 20
-RESULT_SCHEMA_VERSION = 1
+RESULT_SCHEMA_VERSION = 2
+FREE_RETRY_SECONDS = 10 * 60
 
 CACHE_COLLECTION = "mnc_pages_cache"
 CACHE_TTL_SECONDS = 6 * 3600
@@ -426,11 +427,14 @@ def _get_cache_collection():
         return None
 
 
-def _cache_key(rows: List[Dict[str, Any]], terms: List[str], us_only: bool) -> str:
+def _cache_key(rows: List[Dict[str, Any]], titles: List[str], skills: List[str], us_only: bool) -> str:
     basis = json.dumps({
         "v": RESULT_SCHEMA_VERSION,
         "slugs": sorted(f"{_source_kind(r)}:{r['slug']}" for r in rows),
-        "terms": sorted(t.lower() for t in terms),
+        # Fetchers cap ordered titles and pre-cache relevance also uses
+        # full role nouns and up to 30 skills, beyond the query terms.
+        "titles": titles,
+        "skills": skills[:30],
         "us": bool(us_only),
     }, sort_keys=True)
     return hashlib.sha256(basis.encode()).hexdigest()
@@ -534,21 +538,28 @@ def run_mnc_search(
 
     errors: List[str] = []
     coll = _get_cache_collection()
-    key = _cache_key(rows, terms, us_only)
-    cache_hit = False
+    key = _cache_key(rows, titles, skills, us_only)
+    metadata: Dict[str, Any] = {}
     raw_jobs: Optional[List[Dict[str, Any]]] = None
     if not force_refresh:
-        raw_jobs = _read_cache(coll, key)
-        cache_hit = raw_jobs is not None
+        raw_jobs = _read_cache(coll, key, metadata=metadata)
+    failures = dict(metadata.get("failed_sources") or {})
+    todo = rows if raw_jobs is None else []
+    if raw_jobs is not None and failures:
+        attempted = metadata.get("attempted_at") or metadata["cached_at"]
+        age = (datetime.now(timezone.utc) - attempted.replace(tzinfo=timezone.utc)).total_seconds()
+        if age >= FREE_RETRY_SECONDS:
+            todo = [r for r in rows if r["slug"] in failures and not is_paid_source(r)]
+    cache_hit = raw_jobs is not None and not todo
 
     companies_total = len(rows)
     companies_done = 0
     companies_with_results = 0
 
-    if raw_jobs is None:
-        collected: List[Dict[str, Any]] = []
-        done = 0
-        hits: set = set()
+    if not cache_hit:
+        collected = list(raw_jobs or [])
+        done = companies_total - len(todo)
+        hits = {j.get("tenant") for j in collected}
         matchers = _role_matchers(titles)
         stream_rx = [(s, _build_match_regex(s)) for s in skills[:30]]
         prov_cache: Dict[str, Tuple[int, List[str]]] = {}
@@ -570,7 +581,7 @@ def run_mnc_search(
         def _snapshot() -> None:
             if not partial_cb:
                 return
-            rows_snap = list({j["job_id"]: j for j in collected}.values())
+            rows_snap = list({j["job_id"]: dict(j) for j in collected}.values())
             for j in rows_snap:
                 sc, mt = _provisional(j)
                 j["match_score"] = sc
@@ -615,7 +626,7 @@ def run_mnc_search(
                 else:
                     jobs_c = _fetch_aggregator(r, title_terms)
             except Exception as e:
-                return [], f"{r['slug']}: {type(e).__name__}"
+                return [], type(e).__name__
             jobs_c = [j for j in jobs_c
                       if j.get("days_ago") is not None and j["days_ago"] <= WINDOW_DAYS]
             if us_only:
@@ -629,7 +640,8 @@ def run_mnc_search(
             return jobs_c, None
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            futures = {pool.submit(_one_company, r): r for r in rows}
+            futures = {pool.submit(_one_company, r): r for r in todo}
+            pending_slugs = {r["slug"] for r in todo}
             try:
                 for fut in as_completed(futures, timeout=overall_timeout):
                     r = futures[fut]
@@ -637,27 +649,34 @@ def run_mnc_search(
                     try:
                         items, err = fut.result()
                     except Exception as e:  # pragma: no cover
-                        items, err = [], str(e)
+                        items, err = [], type(e).__name__
+                    pending_slugs.discard(r["slug"])
                     if err:
-                        diagnostics["task_errors"] += 1
+                        failures[r["slug"]] = err
+                    else:
+                        failures.pop(r["slug"], None)
                     if items:
                         hits.add(r["slug"])
                         collected.extend(items)
                     if partial_cb and done % STREAM_EVERY_TASKS == 0:
                         _snapshot()
             except TimeoutError:
-                pending = sum(1 for f in futures if not f.done())
-                errors.append(f"timeout: {pending} companies did not finish")
+                failures.update(dict.fromkeys(pending_slugs, "TimeoutError"))
+                errors.append(f"timeout: {len(pending_slugs)} companies did not finish")
                 for f in futures:
                     if not f.done():
                         f.cancel()
         companies_done = done
         companies_with_results = len(hits)
         raw_jobs = list({j["job_id"]: j for j in collected}.values())
-        _write_cache(coll, key, raw_jobs)
+        metadata.update(failed_sources=failures, attempted_at=datetime.now(timezone.utc))
+        _write_cache(coll, key, raw_jobs, metadata=metadata)
+        if failures:
+            logger.warning("mnc-jobs: failed sources=%s", failures)
     else:
         companies_done = companies_total
         companies_with_results = len({j.get("tenant") for j in raw_jobs})
+    diagnostics.update(task_errors=len(failures), failed_sources=failures)
 
     # Serve path: recompute recency IN THE VIEWER'S TIMEZONE, apply window +
     # remote filters.
@@ -707,7 +726,7 @@ def run_mnc_search(
                 e = by_id.get(rj["job_id"])
                 if e is not None:
                     rj["description"] = e["description"]
-            _write_cache(coll, key, raw_jobs)
+            _write_cache(coll, key, raw_jobs, metadata=metadata)
 
     jobs = jobs[:GLOBAL_KEEP]
     _attach_feasibility(jobs, skills, resume_years)
