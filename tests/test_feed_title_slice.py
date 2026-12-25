@@ -143,3 +143,25 @@ def test_many_title_patterns_share_one_result_limit_and_keep_literal_metacharact
     db.job_postings.update_many({}, {"$set": {"status": "active"}})
     rows = inv.find_active_fresh(title_pattern=patterns, source="workday", limit=1)
     assert _ids(rows) == {"1"}
+
+
+def test_personalized_reads_skip_complete_windows_but_always_find_other_families(monkeypatch):
+    monkeypatch.setattr(inventory_feed, "CANDIDATE_LIMIT", 10)
+    monkeypatch.setattr(experience_view, "for_user", lambda _: {"levels": ["mid"]})
+    reads = []
+
+    def fetch(**kwargs):
+        reads.append(kwargs)
+        return []
+
+    monkeypatch.setattr(inv, "find_active_fresh", fetch)
+    dated = [{"job_id": str(i), "posted_at_confidence": "exact"} for i in range(10)]
+    undated = [{"job_id": str(i + 10), "posted_at_confidence": inv.CONFIDENCE_UNKNOWN} for i in range(2)]
+    for window, complete in [(dated[:9] + undated[:1], True), (dated, False), (undated, False),
+                             ([], True), (None, False)]:
+        reads.clear()
+        inventory_feed._personal_candidates(["Operations Analyst"], ["operations"], "user@example.test",
+                                            window=window, tenants=["target"], source="workday")
+        assert any(r.get("exclude_families") == ["operations"] and r.get("title_pattern") for r in reads)
+        assert all(r["tenants"] == ["target"] and r["source"] == "workday" for r in reads)
+        assert sum(bool(r.get("role_families")) for r in reads) == (0 if complete else 2)

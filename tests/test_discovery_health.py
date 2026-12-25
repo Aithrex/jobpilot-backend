@@ -108,3 +108,21 @@ def test_domain_summary_excludes_outdated_and_unfinished_boards():
     assert queue[0]["slow"] == 1 and queue[0]["declined"] == 1
     assert queue[0]["review"] == "match_evidence"
     assert "@example.test" not in str(queue)
+
+
+def test_domain_rollup_never_sorts_full_snapshot_documents_on_server(monkeypatch):
+    from services import discovery_health as health
+
+    db, now = mongomock.MongoClient().db, datetime.now(UTC)
+    db.board_snapshots.insert_many([
+        {"source": "careers", "built_at": now,
+         "delivery": {"families": ["hr"], "priority": "zero", "review": "fresh_supply"}}
+        for _ in range(501)
+    ])
+    # Mongo applies find().sort() before the projection. Seven production
+    # boards already exceeded its blocking sort memory limit.
+    def no_sort(*args, **kwargs):
+        raise AssertionError("Snapshot payloads must not participate in a server sort")
+
+    monkeypatch.setattr(type(db.board_snapshots.find({})), "sort", no_sort)
+    assert health.review_domains(db, now)[0]["boards"] == 500

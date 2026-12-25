@@ -434,7 +434,7 @@ def _apply_experience_view(row: Dict[str, Any], view: Dict[str, Any]) -> None:
 
 
 def _personal_candidates(titles: List[str], families: List[str], user_email: str,
-                         *, profiles=(), **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                         *, profiles=(), window=None, **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Read the user's level independently of the newest all-level window.
 
     A posted_before cursor loses ties (entire days at some employers).
@@ -460,7 +460,14 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     # A full all-level window plus the old slices still cut through a
     # senior/staff search. Give the independent level read its own headroom.
     limit = 2 * (CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE)
-    own = read(role_families=families, limit=limit)
+    # The two slices of the initial family query have independent limits.
+    # When neither filled, adding a level predicate cannot find another row.
+    # All original rows remain in build_feed's union, including unknown levels.
+    complete = False
+    if window is not None and len(window) < CANDIDATE_LIMIT + max(1, CANDIDATE_LIMIT // 5):
+        unknown = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in window)
+        complete = len(window) - unknown < CANDIDATE_LIMIT and unknown < max(1, CANDIDATE_LIMIT // 5)
+    own = [] if complete else read(role_families=families, limit=limit)
     targets = []
     pattern = title_patterns(titles, cap=52)
     if _hr_systems_only(titles, set(families)):
@@ -481,7 +488,7 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     if pattern:
         targets = read(exclude_families=families, title_pattern=pattern, limit=TITLE_SLICE)
         undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
-        if not own or len(own) - undated >= limit or undated >= max(1, limit // 5):
+        if not complete and (not own or len(own) - undated >= limit or undated >= max(1, limit // 5)):
             # Broad profiles can saturate even the level-specific window.
             targets.extend(read(role_families=families, title_pattern=pattern, limit=TITLE_SLICE))
     # Keep this budget independent. An adjacent search cannot crowd out a
@@ -1507,7 +1514,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                      work_mode="remote" if remote_only else None)
     personalized = bool(all_geos and user_email and profile and families)
     if personalized:
-        own, targets = _personal_candidates(titles, families, user_email,
+        own, targets = _personal_candidates(titles, families, user_email, window=window,
                                             profiles=profile.get("_profiles") or (), **retrieval)
     else:
         own = _own_level_slice(window, user_email, role_families=families or None, **retrieval)
