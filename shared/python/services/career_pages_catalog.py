@@ -195,6 +195,21 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "EnableComp", "ats": "lever", "slug": "enablecomp", "industry": "healthtech"},
     # https://www.aliviaanalytics.com/about/culture-careers/ links this Ashby board.
     {"display_name": "Alivia Analytics", "ats": "ashby", "slug": "alivia-analytics", "industry": "healthtech"},
+    # Verified via the named employers' embedded boards or direct Apply links.
+    # https://www.uasisolutions.com/careers
+    {"display_name": "UASI", "ats": "greenhouse", "slug": "uasi", "industry": "healthcare"},
+    # https://www.imaginepediatrics.org/careers/
+    {"display_name": "Imagine Pediatrics", "ats": "greenhouse", "slug": "imaginepediatrics", "industry": "healthcare"},
+    # https://www.machinify.com/careers
+    {"display_name": "Machinify", "ats": "greenhouse", "slug": "machinifyinc", "industry": "healthtech"},
+    # https://www.kodiaksolutions.io/careers
+    {"display_name": "Kodiak Solutions", "ats": "greenhouse", "slug": "kodiaksolutions", "industry": "healthtech"},
+    # https://www.nesthealth.com/careers
+    {"display_name": "Nest Health", "ats": "ashby", "slug": "nest-health", "industry": "healthcare"},
+    # https://www.versemedical.com/careers
+    {"display_name": "Verse Medical", "ats": "ashby", "slug": "versemedical", "industry": "healthtech"},
+    # https://www.codametrix.com/careers
+    {"display_name": "CodaMetrix", "ats": "ashby", "slug": "CodaMetrix", "industry": "healthtech"},
     {"display_name": "Clover Health", "ats": "greenhouse", "slug": "cloverhealth", "industry": "healthtech"},
     {"display_name": "Coalition", "ats": "greenhouse", "slug": "coalition", "industry": "insurance"},
     {"display_name": "Cockroach Labs", "ats": "greenhouse", "slug": "cockroachlabs", "industry": "tech"},

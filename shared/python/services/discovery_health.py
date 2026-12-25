@@ -3,12 +3,13 @@
 A supply flag is a review cue. These are server-side US default estimates,
 before browser-only filters. Never change a user's search or infer scarcity.
 """
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import timedelta, timezone
 import logging
 import re
 
 from services import experience_view, fit_score, inventory_feed as feed
+from services.posting_identity import apply_url_key
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ def reach(rows, levels, titles):
     counts = Counter(jobs_7d=0, duplicate_ids=0, missing_links=0, undated=0,
                      outside_us=0, level_filtered=0, sponsor_refusal=0, unsupported=0,
                      low_score=0, related_only=0, outside_window=0)
-    seen, employers, covered = set(), set(), set()
+    seen, links, employers, covered = set(), set(), set(), set()
     patterns = {p: re.compile(pattern, re.I)
                 for p in feed.title_phrases(titles, cap=52) if (pattern := feed.title_pattern([p]))}
     for row in rows:
@@ -45,17 +46,22 @@ def reach(rows, levels, titles):
         if not str(row.get("apply_link") or "").startswith(("https://", "http://")):
             counts["missing_links"] += 1
             continue
-        key = row.get("job_id") or row["apply_link"]
-        if key in seen:
-            counts["duplicate_ids"] += 1
-            continue
-        seen.add(key)
         if not feed._supported_match(row):
             counts["unsupported"] += 1
             continue
         if (row.get("match_score") or 0) < 65:
             counts["low_score"] += 1
             continue
+        # A weak or unsupported copy cannot mask a later supported match.
+        key = row.get("job_id")
+        link = apply_url_key(row["apply_link"])
+        if (key and key in seen) or (link and link in links):
+            counts["duplicate_ids"] += 1
+            continue
+        if key:
+            seen.add(key)
+        if link:
+            links.add(link)
         counts["jobs_7d"] += 1
         employer = row.get("canonical_employer_id") or str(row.get("company") or "").casefold()
         if employer:
@@ -122,21 +128,49 @@ def review_catalog(db, now):
                 {k: v for k, v in states.items() if v not in ("validated", "empty")})
 
 
-def review_board(db, email, sig, params, tabs, seconds):
+def review_board(db, email, sig, params, tabs, seconds, measurement):
     """Run only after both sources complete. No emails or raw titles in logs."""
-    if set(tabs) != {"careers", "workday"}:
+    if not measurement or set(tabs) != {"careers", "workday"}:
         logger.warning("board delivery incomplete sources=%s", sorted(tabs))
         return
     levels = experience_view.for_user(email).get("levels") or []
     titles = params.get("titles") or []
     info = reach((r for rows in tabs.values() for r in rows), levels, titles)
     families = {fit_score.classify_role(t) for t in titles} - {None}
-    query = {"user_email": email, "source": "careers", "sig": sig}
-    # One small diagnostic attached to the existing expiring snapshot. Compare
-    # only like searches, never retain a separate user history.
-    old = db.board_snapshots.find_one(query, {"delivery.jobs_7d": 1}) or {}
-    previous = (old.get("delivery") or {}).get("jobs_7d")
+    built_at, previous = measurement
+    query = {"user_email": email, "source": "careers", "sig": sig, "built_at": built_at}
+    info["families"] = sorted(families) or ["unclassified"]
     info["declined"] = previous is not None and previous >= 10 and info["jobs_7d"] < previous / 2
     info["slow_build"] = seconds > 5
-    db.board_snapshots.update_one(query, {"$set": {"delivery": info}})
+    if not db.board_snapshots.update_one(query, {"$set": {"delivery": info}}).matched_count:
+        return
     logger.info("board delivery families=%s stats=%s", sorted(families), info)
+
+
+def review_domains(db, now):
+    """Prioritize recent completed boards. A mixed search counts once per family."""
+    totals, reasons = defaultdict(Counter), defaultdict(Counter)
+    query = {"source": "careers", "built_at": {"$gte": now - timedelta(days=1), "$lte": now},
+             "delivery.families": {"$exists": True}}
+    docs = db.board_snapshots.find(query, {"delivery": 1, "_id": 0}, max_time_ms=1500)
+    for doc in docs.sort("built_at", -1).limit(500):
+        stats = doc["delivery"]
+        for family in set(stats["families"]):
+            counts = totals[family]
+            counts["boards"] += 1
+            counts["zero"] += stats["priority"] == "zero"
+            counts["thin"] += stats["priority"] == "thin"
+            counts["declined"] += bool(stats.get("declined"))
+            counts["slow"] += bool(stats.get("slow_build"))
+            if stats.get("review") and stats["priority"] != "normal":
+                reasons[family][stats["review"]] += 1
+    queue = []
+    for family, counts in totals.items():
+        if not any(counts[k] for k in ("zero", "thin", "declined", "slow")):
+            continue
+        reason = reasons[family].most_common(1)
+        queue.append(dict(counts, family=family, review=reason[0][0] if reason else
+                          "delivery_decline" if counts["declined"] else "build_latency"))
+    queue.sort(key=lambda r: (-r["zero"], -r["thin"], -r["declined"], -r["slow"], r["family"]))
+    logger.info("board review last_24h sample_limit=500 priorities=%s", queue[:10])
+    return queue

@@ -19,7 +19,10 @@ def test_employer_additions_have_one_supported_route():
     members = worker._load_career_members()
     for vendor, slug in [("greenhouse", "luminishealth"), ("ashby", "hadrian-automation"),
                          ("greenhouse", "machindustries"), ("lever", "rocketship"),
-                         ("ashby", "fathom")]:
+                         ("ashby", "fathom"), ("greenhouse", "uasi"),
+                         ("greenhouse", "imaginepediatrics"), ("greenhouse", "machinifyinc"),
+                         ("greenhouse", "kodiaksolutions"), ("ashby", "nest-health"),
+                         ("ashby", "versemedical"), ("ashby", "codametrix")]:
         assert sum(worker._identity_of(m) == (vendor, slug, "") for m in members) == 1
 
 
@@ -72,3 +75,36 @@ def test_source_review_distinguishes_unknown_stale_failing_and_empty():
            ("empty", "active", "broken", "old", "review", "missing")]) == {
         "greenhouse:empty": "empty", "greenhouse:active": "validated", "greenhouse:broken": "blocked",
         "greenhouse:old": "recheck", "greenhouse:review": "review", "greenhouse:missing": "unverified"}
+
+
+def test_stronger_duplicate_survives_and_different_requisitions_count():
+    from services import discovery_health as health
+
+    row = dict(job_id="1", company="A", days_ago=2, apply_link="https://example.test/jobs/12345",
+               title="Medical Coder", seniority="mid", match_score=79, fit={"eligibility": "eligible"})
+    same = dict(row, job_id="2", apply_link=row["apply_link"] + "?utm_source=mirror")
+    other = dict(row, job_id="3", apply_link="https://example.test/jobs/12346")
+    for rows in ([dict(row, match_score=51), row, same, other], [other, same, row, dict(row, match_score=51)]):
+        info = health.reach(rows, ["mid"], ["Medical Coder"])
+        assert info["jobs_7d"] == 2
+        assert info["duplicate_ids"] == 1 and info["low_score"] == 1
+
+
+def test_domain_summary_excludes_outdated_and_unfinished_boards():
+    from services import discovery_health as health
+    db, now = mongomock.MongoClient().db, datetime.now(UTC)
+    for i, (domain, priority, hours) in enumerate([
+            ("accounting", "thin", 1), ("hr", "zero", 1), ("hr", "normal", 2),
+            ("retail", "zero", 30), ("hr", "zero", 2)]):
+        db.board_snapshots.insert_one({
+            "source": "careers", "built_at": now - timedelta(hours=hours), "user_email": f"{i}@example.test",
+            "delivery": {"families": [domain], "priority": priority, "review": "match_evidence",
+                         "slow_build": i == 1, "declined": i == 2},
+        })
+    db.board_snapshots.insert_one({"source": "careers", "built_at": now})
+    queue = health.review_domains(db, now)
+    assert [item["family"] for item in queue] == ["hr", "accounting"]
+    assert queue[0]["zero"] == 2 and queue[0]["boards"] == 3
+    assert queue[0]["slow"] == 1 and queue[0]["declined"] == 1
+    assert queue[0]["review"] == "match_evidence"
+    assert "@example.test" not in str(queue)

@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.28"
+FIT_SCORE_VERSION = "fit-v2.29"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,8 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", "fit-v2.27", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", "fit-v2.27", "fit-v2.28",
+     FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1037,10 +1038,13 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
     # "auditor" as healthcare. Longer phrases win over the finance noun.
     "medical_coding": [
         "medical coding", "medical coder", "medical records coder", "him coder",
+        "certified professional coder", "hospital coder", "pro fee coder",
         "inpatient coder", "outpatient coder", "inpatient coding", "outpatient coding",
         "certified coder", "coder outpatient", "coder inpatient", "clinical documentation quality reviewer",
         "professional fee coder", "facility coder", "hcc coder", "hcc coding",
         "risk adjustment coder", "risk adjustment coding", "risk adjustment analyst",
+        "risk adjustment auditor", "hcc auditor", "drg clinical validation",
+        "coding audit specialist", "coding compliance specialist", "coding quality specialist",
         "coding auditor", "coding specialist", "coding compliance auditor",
         "coding denials auditor", "drg auditor", "clinical documentation quality & education specialist",
         "coding quality auditor", "coding data quality auditor", "coding quality analyst",
@@ -1324,6 +1328,13 @@ def _compile_families() -> Tuple[re.Pattern, Dict[str, str]]:
 
 _FAMILY_RE, _PHRASE_TO_FAMILY = _compile_families()
 
+# The generic finance noun wins a left-to-right search on reversed job titles.
+# Match only the role at the start and its immediate clinical qualification.
+# Inventory normalization replaces commas and colons with spaces.
+CLINICAL_AUDITOR = re.compile(
+    r"^(?:(?:sr\.?|senior|lead)\s+)?auditor[\s–—,:/-]+"
+    r"(?:medical[ -]coding|coding[ -]compliance|drg[ -](?:clinical[ -])?validation|risk[ -]adjustment)\b")
+
 # The software families. A title that resolves into one of these but carries a
 # PHYSICAL-engineering qualifier has been misread.
 _SOFTWARE_FAMILIES = frozenset({
@@ -1576,6 +1587,8 @@ def classify_role(text: Any) -> Optional[str]:
         return None
     if len(blob) <= 180 and _HR_PLATFORM_ROLE.search(blob):
         return "hr"
+    if len(blob) <= 180 and "auditor" in blob and CLINICAL_AUDITOR.match(blob):
+        return "medical_coding"
     if len(blob) <= 180 and _power_engineering_title(blob):
         return "hardware_engineering"
     if re.fullmatch(r"(?:(?:senior|sr\.?|assistant) )?manager[,\s-]+corporate finance", blob.strip()):
@@ -1602,6 +1615,9 @@ def classify_role(text: Any) -> Optional[str]:
     m = _FAMILY_RE.search(blob)
     if m:
         fam = _PHRASE_TO_FAMILY.get(m.group(0))
+        if (fam == "medical_coding" and len(blob) <= 180 and
+                re.search(r"\bsoftware (?:development|developer|engineer(?:ing)?)\b", blob)):
+            return "software_engineering"
         # A physical-domain qualifier vetoes a software reading. "Hardware
         # Reliability Engineer" is a hardware role that happens to contain the
         # phrase "reliability engineer"; reading it as SRE puts a corrosion
@@ -2325,7 +2341,42 @@ _DEGREE_LEVELS: Sequence[Tuple[int, re.Pattern]] = (
 # certified nursing assistant works in nursing and definitively does NOT hold
 # an RN license, so that resume must be gated, while a charge nurse who simply
 # omitted the licence line must not be.
+_CPC = re.compile(r"\b(?:cpc|certified professional coder)\b")
+_CPC_MANDATORY = re.compile(
+    r"\b(?:must (?:have|hold|possess) (?:an? )?(?:active |current )?cpc|"
+    r"cpc (?:certification )?(?:is )?required)\b")
+_CPC_ALTERNATIVE = re.compile(
+    r"\b(?:ccs|coc|cic|crc|rhit|rhia|equivalent|within|preferred|optional|"
+    r"not required|or|upon hire|after hire|eligible to obtain)\b")
+
+
+def _requires_cpc(required: str) -> bool:
+    """Gate only explicit current CPC requirements in medical coding jobs."""
+    lines = [line.strip(" -•*") for line in required.splitlines() if line.strip()]
+    for i, line in enumerate(lines):
+        if not _CPC.search(line):
+            continue
+        adjacent = " ".join(lines[max(0, i - 1):i + 2])
+        if (_CPC_ALTERNATIVE.search(line) or re.search(r"\b(?:ccs|coc|cic|rhit|rhia)\b", adjacent)
+                or (i and lines[i - 1].endswith((" or", "/", "one of:")))
+                or (i + 1 < len(lines) and lines[i + 1].startswith(("or ", "within ", "preferred")))):
+            continue
+        if _CPC_MANDATORY.search(line):
+            return True
+        if (re.fullmatch(r"certified professional coder \(cpc\)[.]?", line)
+                and re.search(r"(?m)^(?:minimum |required )?(?:requirements|qualifications):?$",
+                              "\n".join(lines[:i]))):
+            return True
+    return False
+
+
 LICENSE_RULES: Sequence[Dict[str, Any]] = (
+    {
+        "key": "cpc",
+        "label": "Certified Professional Coder (CPC) credential",
+        "jd": _CPC,
+        "resume": _CPC,
+    },
     {
         "key": "rn_license",
         "label": "Registered nurse license",
@@ -3032,8 +3083,13 @@ def _extract_requirements_cached(jd_text: str, title: str) -> Dict[str, Any]:
             for line in required_region.splitlines()):
         licenses.append({"key": _SERIES_KEY, "label": "Series 7 and either Series 63 or Series 66"})
     for rule in LICENSE_RULES:
-        if rule["jd"].search(combined):
-            licenses.append({"key": rule["key"], "label": rule["label"]})
+        if rule["key"] == "cpc":
+            if not ("cpc" in required_region and classify_role(title) == "medical_coding"
+                    and _requires_cpc(required_region)):
+                continue
+        elif not rule["jd"].search(combined):
+            continue
+        licenses.append({"key": rule["key"], "label": rule["label"]})
 
     experience_text = _DEGREE_SUBSTITUTE.sub("", jd_text) if "in lieu" in blob else jd_text
     years_blob = combined if experience_text == jd_text else title_blob + "\n" + _norm(experience_text)
