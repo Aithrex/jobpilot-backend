@@ -128,6 +128,116 @@ def test_scores_come_from_the_shared_engine(db):
     assert job["matched_skills"]
 
 
+FULL_JD = JD + (" You will design reliable deployment pipelines, automate incident response, "
+                "and monitor our cloud infrastructure with the rest of the platform team.")
+
+
+@pytest.fixture
+def preview_user(monkeypatch):
+    from services import experience_view, workday_jobs_service
+    profile = fit_score._profile_from_skills(SKILLS, ["DevOps Engineer"], 6)
+    profile["degree_level"] = 2
+    profile["experience_skills"] = set(map(str.lower, SKILLS))
+    profile["years"] = 6
+    monkeypatch.setattr(fit_score, "load_profiles_for_user", lambda _: [
+        {"resume_id": "r", "filename": "cv.pdf", "profile": profile}
+    ])
+    monkeypatch.setattr(workday_jobs_service, "_load_resume_profile", lambda _: (SKILLS, 6))
+    monkeypatch.setattr(experience_view, "for_user", lambda _: {"levels": ["senior"], "years": 6})
+    return _payload(user_email="reader@example.test", board="for_you")
+
+
+def test_board_preview_is_bounded_and_scores_like_the_full_search(db, preview_user, monkeypatch):
+    from services import board_preview
+    _seed(40, description=FULL_JD)
+    complete = feed.build_feed(feed.SOURCE_CAREER, preview_user)
+    full = {row["job_id"]: row for row in complete["jobs"]}
+    assert len(full) > 24
+    reads = []
+    original = inv.find_active_fresh
+
+    def track(**kwargs):
+        reads.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(inv, "find_active_fresh", track)
+    preview = board_preview.build(preview_user)
+    assert len(reads) == 2
+    assert all(q["role_families"] and q["limit"] <= 128 and q["max_age_days"] <= 7
+               and not q["include_undated"] for q in reads)
+    assert set(preview) == {"careers"}
+    tab = preview["careers"]
+    assert tab["preview"] and not tab["cache_hit"]
+    assert len(tab["jobs"]) == tab["total"] == 24
+    for row in tab["jobs"]:
+        final = full[row["job_id"]]
+        assert row["fit"] == final["fit"] and row["match_score"] == final["match_score"]
+        assert row["match_score"] >= 65 and row["fit"]["eligibility"] == "eligible"
+        assert not any(key.startswith("_") for key in row)
+        assert "tech" not in row and "user_email" not in row
+        assert set(row["matched_resume"]) == {"resume_id", "filename"}
+
+
+def test_preview_respects_filters_and_excludes_unreachable_openings(db, preview_user):
+    from services import board_preview
+    _seed(1, tenant="current", description=FULL_JD)
+    _seed(1, tenant="old", days=9, description=FULL_JD)
+    _seed(1, tenant="brief")
+    _seed(1, tenant="foreign", industry="banking", description=FULL_JD)
+    _seed(1, tenant="refusal", description=FULL_JD + " No visa sponsorship available.")
+    _seed(1, tenant="junior", title="DevOps Engineer Intern", description=FULL_JD)
+    payload = dict(preview_user, industries=["tech"])
+    tab = board_preview.build(payload)["careers"]
+    assert [row["tenant"] for row in tab["jobs"]] == ["current"]
+    assert not board_preview.build(dict(payload, companies=["other"]))
+    assert not board_preview.build(dict(payload, min_salary=160000, include_unknown_salary=False))
+
+
+def test_preview_never_uses_request_flag_on_regular_search(db, preview_user):
+    _seed(1)
+    assert feed.build_feed(feed.SOURCE_CAREER, dict(preview_user, preview=True)) is None
+
+
+def test_preview_skips_unpersonalized_requests_and_legacy_scan(db, monkeypatch):
+    from services import board_preview
+    monkeypatch.setattr(inv, "find_active_fresh", lambda **kwargs: pytest.fail("unbounded query"))
+    assert not board_preview.build(_payload(board="for_you"))
+    assert not board_preview.build(_payload(board="for_you", user_email="new@example.test"))
+    monkeypatch.setenv("FEED_MATCH_MODE", "scan")
+    monkeypatch.setattr(feed, "build_feed", lambda *a, **k: pytest.fail("unexpected inventory read"))
+    assert not board_preview.build(_payload(board="for_you", user_email="new@example.test"))
+
+
+def test_preview_preserves_the_successful_source_and_shares_one_deadline(monkeypatch):
+    from services import board_preview
+    payload = _payload(board="for_you", user_email="reader@example.test")
+    attempted = []
+
+    def one_failed(source, payload, *, preview_until):
+        assert preview_until > 0
+        attempted.append(source)
+        if source == feed.SOURCE_CAREER:
+            raise TimeoutError()
+        return {"jobs": [{"job_id": "w"}]}
+
+    monkeypatch.setattr(feed, "build_feed", one_failed)
+    assert board_preview.build(payload)["workday"]["jobs"][0]["job_id"] == "w"
+    attempted.clear()
+    monkeypatch.setattr(board_preview, "DB_BUDGET_SECONDS", 0)
+    assert not board_preview.build(payload)
+    assert attempted == []
+
+
+def test_preview_stops_scoring_after_a_completed_batch(db, preview_user, monkeypatch):
+    from types import SimpleNamespace
+    _seed(24, description=FULL_JD)
+    ticks = iter((0.1, 3.0))
+    monkeypatch.setattr(feed, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    tab = feed.build_feed(feed.SOURCE_CAREER, preview_user, preview_until=2.8)
+    assert len(tab["jobs"]) == 8
+    assert all(job["fit"]["eligibility"] == "eligible" for job in tab["jobs"])
+
+
 # ---------------------------------------------------------------------------
 # Defer rather than lie
 # ---------------------------------------------------------------------------

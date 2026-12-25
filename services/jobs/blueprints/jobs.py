@@ -728,7 +728,9 @@ def board_snapshot_read():
       sources: {workday, careers, mncs}}` where each source is a scan result
     or null. `fresh: true` means the board needs no scan; otherwise the client
     shows what is here and scans. Reading also marks the user as active, which
-    is what keeps their board refreshed.
+    is what keeps their board refreshed. With include_preview=true a miss
+    can return preview=true, fresh=false and a small provisional result.
+    The client must still run all three scans and replace provisional rows.
     """
     client_ip = get_client_ip(request)
     if get_rate_limiter().is_rate_limited(f"jobs_board_snapshot:{client_ip}",
@@ -751,7 +753,7 @@ def board_snapshot_read():
         from services import board_snapshot
         if payload["titles"]:
             board_snapshot.record_request(payload)
-        return jsonify(board_snapshot.load(payload)), 200
+        return jsonify(board_snapshot.load(payload, include_preview=data.get("include_preview") is True)), 200
     except Exception as e:
         # A missing snapshot is a normal answer; so is a broken read. The
         # client falls back to scanning either way.

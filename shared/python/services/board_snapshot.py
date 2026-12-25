@@ -252,7 +252,7 @@ def save(email: str, key: str, sig: str, result: Dict[str, Any], *,
          built_by: str, seconds: Optional[float] = None) -> Optional[tuple[datetime, Optional[int]]]:
     """Store one built tab. Sized like a poll response, so a stored board can
     always be served."""
-    if key not in SOURCES or not isinstance(result, dict):
+    if key not in SOURCES or not isinstance(result, dict) or result.get("preview"):
         return
     from services.resume_service import fit_feed_result
     db = _db()
@@ -284,7 +284,7 @@ def save_from_scan(payload: Dict[str, Any], job_type: str, result: Any) -> bool:
     key = _KEY_OF_JOB.get(job_type)
     if not key or not isinstance(result, dict) or not is_board_request(payload):
         return False
-    if result.get("ok") is False:
+    if result.get("ok") is False or result.get("preview"):
         return False
     sig = signature(params_of(payload))
     save(str(payload["user_email"]), key, sig, result, built_by="scan")
@@ -295,7 +295,8 @@ def save_from_scan(payload: Dict[str, Any], job_type: str, result: Any) -> bool:
 # Reads
 # --------------------------------------------------------------------------
 
-def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str, Any]:
+def load(payload: Dict[str, Any], *, now: Optional[datetime] = None,
+         include_preview: bool = False) -> Dict[str, Any]:
     """The stored board for this exact request, with its age.
 
     `fresh` is True only when ALL tabs are present, built from this request,
@@ -350,6 +351,15 @@ def load(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str
             all_fresh = False
     present = [k for k, v in out["sources"].items() if v is not None]
     if not present:
+        if include_preview and params["titles"]:
+            try:
+                from services import board_preview
+                preview = board_preview.build(payload)
+                if preview:
+                    out["sources"].update(preview)
+                    out.update(available=True, preview=True)
+            except Exception as exc:
+                logger.warning("board preview unavailable: %s", type(exc).__name__)
         return out
     out["available"] = True
     out["fresh"] = all_fresh and len(present) == len(SOURCES)

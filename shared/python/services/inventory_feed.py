@@ -33,6 +33,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -1405,11 +1406,14 @@ def _window_counts(jobs: List[Dict[str, Any]]) -> Dict[str, int]:
     return counts
 
 
-def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def build_feed(source: str, payload: Dict[str, Any], *,
+               preview_until: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """Serve one feed tab from inventory, or None when it cannot.
 
     Small slices normally defer to the live crawl. Workday listings supplied
     by Muse are available only from inventory, including on narrow searches.
+    A preview scores a bounded recent slice for a cold personalized board.
+    This internal option must never be forwarded to a completed search.
     """
     from services import job_inventory_service as inv
     from services.workday_jobs_service import (
@@ -1488,6 +1492,23 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                       _hr_systems_only(titles, _resume_families(profile)) and
                       any("hr systems" in ((p.get("profile") or {}).get("legacy_specialties") or ())
                           for p in profile.get("_profiles") or []))
+    personalized = bool(all_geos and user_email and profile and families)
+    preview = preview_until is not None
+    preview_filters = {}
+    if preview:
+        if not personalized:
+            return None
+        # Reuse the indexed role/cost/date path. The full scan separately
+        # recovers undated, misclassified and adjacent roles and older jobs.
+        from services import experience_view
+        experience = experience_view.for_user(user_email)
+        bands = [b for b, level in experience_view._VIEW_OF_BAND.items()
+                 if level in (experience.get("levels") or [])]
+        preview_filters = dict(
+            seniorities=bands + [inv.SENIORITY_UNKNOWN] if bands else None,
+            senior_years_limit=_senior_limit(experience),
+            title_pattern=fit_score.HR_PLATFORM if hr_systems else None,
+        )
     try:
         docs = inv.find_active_fresh(
             source=None if source == SOURCE_CAREER else source,
@@ -1495,13 +1516,14 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
             role_families=families or None,
             industries=industries or None,
             tenants=companies or None,
-            max_age_days=WINDOW_DAYS,
+            max_age_days=min(7, WINDOW_DAYS) if preview else WINDOW_DAYS,
             work_mode="remote" if remote_only else None,
-            limit=CANDIDATE_LIMIT,
+            limit=128 if preview else CANDIDATE_LIMIT,
             # The authenticated tabs are a browse surface, not the guest
             # freshness promise, so a posting whose vendor publishes no date
             # belongs here - ranked below every dated row, never hidden.
-            include_undated=True,
+            include_undated=not preview,
+            **preview_filters,
         )
     except Exception as exc:
         logger.warning("inventory_feed: retrieval failed for %s: %s",
@@ -1512,14 +1534,17 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                      sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
                      industries=industries or None, tenants=companies or None,
                      work_mode="remote" if remote_only else None)
-    personalized = bool(all_geos and user_email and profile and families)
-    if personalized:
+    if preview:
+        if not window:
+            return None
+        own, targets = [], []
+    elif personalized:
         own, targets = _personal_candidates(titles, families, user_email, window=window,
                                             profiles=profile.get("_profiles") or (), **retrieval)
     else:
         own = _own_level_slice(window, user_email, role_families=families or None, **retrieval)
         targets = _title_slice(window, titles, families, user_email, **retrieval)
-    extras = _family_slices(window, families, **retrieval)
+    extras = [] if preview else _family_slices(window, families, **retrieval)
     by_id = {d["job_id"]: d for d in window + own + extras}
     title_extra = list({d["job_id"]: d for d in targets if d["job_id"] not in by_id}.values())
     by_id.update((d["job_id"], d) for d in title_extra)
@@ -1642,7 +1667,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # find more of what the user excluded.
     specialist_rows = (clinical and rows) or (hr_systems and any(
         _hr_systems_role(r.get("title") or "") for r in rows))
-    if (not specialist_rows and not has_muse_result
+    if (not preview and not specialist_rows and not has_muse_result
             and sum(bool(r.get("geo_us", True)) for r in rows) + policy_dropped < MIN_ROWS):
         logger.info("inventory_feed: %s slice too thin (%d < %d) - deferring to crawl",
                     source, len(rows) + policy_dropped, MIN_ROWS)
@@ -1655,10 +1680,20 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
             if _clinical_coder(row.get("title") or "", req):
                 row["_requirements"] = dict(req, role_family="medical_coding")
                 clinical_duties.add(id(row))
-    _score_rows(rows, user_email, skills, resume_years, profile=profile)
+    if preview:
+        # A database timeout cannot interrupt CPU work on a large resume set.
+        # Finish each small batch and keep only rows scored by the normal engine.
+        scored = 0
+        while scored < len(rows) and time.monotonic() < preview_until:
+            batch = rows[scored:scored + 8]
+            _score_rows(batch, user_email, skills, resume_years, profile=profile)
+            scored += len(batch)
+        del rows[scored:]
+    else:
+        _score_rows(rows, user_email, skills, resume_years, profile=profile)
     if personalized:
         from services import experience_view
-        view = experience_view.for_user(user_email)
+        view = experience if preview else experience_view.for_user(user_email)
         for row in rows:
             _apply_experience_view(row, view)
     # Keep unclassified titles. A stale family or a conflicting title
@@ -1743,6 +1778,24 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     except Exception as exc:  # pragma: no cover - enrichment is best effort
         logger.warning("inventory_feed: sponsorship skipped: %s", type(exc).__name__)
 
+    if preview:
+        # The complete board still includes optional categories behind
+        # their existing browser filters. Lead with well-supported matches.
+        levels = view.get("levels") or []
+        rows = [row for row in rows if (
+            _supported_match(row) and row.get("match_score", 0) >= 65
+            and not row.get("related_opportunity")
+            and row.get("sponsorship") != "refused"
+            and str(row.get("apply_link") or "").startswith(("https://", "http://"))
+            and row.get("days_ago") is not None and 0 <= row["days_ago"] < 7
+            and (not levels or not experience_view._VIEW_OF_BAND.get(row.get("seniority"))
+                 or experience_view._VIEW_OF_BAND[row["seniority"]] in levels)
+        )]
+        rows.sort(key=lambda row: not row.get("geo_us", True))
+        rows = rows[:24]
+        if not rows:
+            return None
+
     tenants_with_results = len({r.get("tenant") for r in rows if r.get("tenant")})
     for row in rows:
         row.pop("_requirements", None)
@@ -1760,11 +1813,11 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         "total": len(rows),
         "window_counts": _window_counts([r for r in rows if r.get("geo_us", True)]),
         "query_terms": titles,
-        "tenants_total": _registry_size(source),
+        "tenants_total": 0 if preview else _registry_size(source),
         # The crawl already covered the whole registry; there is no per-request
         # partial progress to report, and claiming otherwise would be a lie the
         # tab's progress UI would render.
-        "tenants_done": _registry_size(source),
+        "tenants_done": 0 if preview else _registry_size(source),
         "tenants_with_results": tenants_with_results,
         "industries_available": _industries_for(source),
         "cache_hit": True,
@@ -1778,7 +1831,10 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         "served_from": "inventory",
         "policy": policy_block,
     }
-    if source == SOURCE_CAREER:
+    if preview:
+        result["preview"] = True
+        result["cache_hit"] = False
+    elif source == SOURCE_CAREER:
         result["ats_available"] = _ats_available()
     return result
 

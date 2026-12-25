@@ -1,5 +1,5 @@
 """Admin tracker metrics, with the real auth gate and an isolated mongomock database."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import mongomock
 import pytest
@@ -132,3 +132,67 @@ def test_detail_only_returns_fields_used_by_tracker_preview(get, db):
     assert row["application"]["status"] == "rejected"
     assert "private" not in str(row)
     assert detail["pipeline"]["reached_interview"] == 1
+
+
+def test_unparsed_uploads_are_not_counted_as_parsed(get, db):
+    db.resume_assets.insert_one({"owner_type": "user", "parse_status": "pending"})
+    stats = get("stats").get_json()
+    assert stats["total_base_resumes"] == 1
+    assert stats["total_parsed_resumes"] == 0
+
+
+def test_sign_ins_cover_old_accounts_and_exact_windows(get, db, monkeypatch):
+    from blueprints import admin
+    now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(admin, "_now", lambda: now)
+    db.users.insert_many([
+        {"email": f"new{i}@example.test", "created_at": now} for i in range(1001)
+    ])
+    for days in (-1, 1, 7, 30, 31):
+        db.users.insert_one({
+            "email": f"{days}@example.test", "name": "Sample",
+            "last_login": now - timedelta(days=days), "last_login_ip": "private",
+            "created_at": now - timedelta(days=60),
+        })
+    db.users.insert_one({"last_login": now, "email": "deleted@test", "is_deleted": True})
+    report = get("stats").get_json()["sign_ins"]
+    assert report["accounts"] == {"24h": 1, "7d": 2, "30d": 3}
+    assert datetime.fromisoformat(report["measured_at"]) == now
+    assert [r["email"] for r in report["latest"]] == [
+        "1@example.test", "7@example.test", "30@example.test", "31@example.test",
+    ]
+    assert set(report["latest"][0]) == {"email", "name", "last_login"}
+
+
+def test_sign_ins_empty_bounded_and_unavailable(get, db, monkeypatch):
+    assert get("stats").get_json()["sign_ins"]["accounts"]["24h"] == 0
+    db.users.insert_many([
+        {"email": f"user{i}@example.test", "last_login": datetime.now(timezone.utc)}
+        for i in range(12)
+    ])
+    report = get("stats").get_json()["sign_ins"]
+    assert len(report["latest"]) == 8
+    assert report["accounts"]["24h"] == 12
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("simulated aggregation error")
+
+    monkeypatch.setattr(db.users, "aggregate", unavailable)
+    assert get("stats").get_json()["sign_ins"] is None
+
+
+def test_sign_in_report_scales_beyond_directory_limit(get, db, monkeypatch):
+    from blueprints import admin
+    now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(admin, "_now", lambda: now)
+    db.users.insert_many([
+        {"email": f"account{i}@example.test", "last_login": now - timedelta(hours=i),
+         "created_at": now - timedelta(days=3000-i), "last_login_ip": "private"}
+        for i in range(2000)
+    ])
+    report = get("stats").get_json()["sign_ins"]
+    assert report["accounts"] == {"24h": 25, "7d": 169, "30d": 721}
+    assert [row["email"] for row in report["latest"]] == [
+        f"account{i}@example.test" for i in range(8)
+    ]
+    assert "private" not in str(report)
