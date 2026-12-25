@@ -453,6 +453,9 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     own = read(role_families=families, limit=limit)
     targets = []
     pattern = title_patterns(titles, cap=52)
+    if _hr_systems_only(titles, set(families)):
+        from services import fit_score
+        pattern.append(fit_score.HR_PLATFORM)
     if "hardware_engineering" in families:
         from services import fit_score
         pattern.append("^" + fit_score.INDUSTRIAL_CANDIDATE.pattern + "$")
@@ -900,6 +903,16 @@ def _role_families(titles: Iterable[str], skills: Iterable[str],
             if fam and fam not in out:
                 out.append(str(fam))
     return out
+
+
+def _hr_systems_role(title: str) -> bool:
+    from services import fit_score
+    return (fit_score.classify_role(title) == "hr" and
+            "hr systems" in fit_score.legacy_specialties([title]))
+
+
+def _hr_systems_only(titles, resume_families) -> bool:
+    return bool(titles and resume_families == {"hr"} and all(_hr_systems_role(t) for t in titles))
 
 
 def _resume_families(profile: Optional[Dict[str, Any]]) -> Set[str]:
@@ -1443,6 +1456,10 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                         for t in titles if fit_score.classify_role(t) == "data_analysis"))
     if clinical:
         families = ["medical_coding"]
+    hr_systems = bool(all_geos and user_email and profile and
+                      _hr_systems_only(titles, _resume_families(profile)) and
+                      any("hr systems" in ((p.get("profile") or {}).get("legacy_specialties") or ())
+                          for p in profile.get("_profiles") or []))
     try:
         docs = inv.find_active_fresh(
             source=None if source == SOURCE_CAREER else source,
@@ -1503,6 +1520,8 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     has_muse_result = False
     physical_duties = set()
     for doc in docs:
+        if hr_systems and fit_score.classify_role(doc.get("title_raw")) != "hr":
+            continue
         physical = personalized and _physical_duties(doc.get("title_raw") or "", doc.get("requirements") or {})
         if physical and "hardware_engineering" not in families:
             continue
@@ -1593,7 +1612,9 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
     # the policy: a warm slice the user's policy narrows is served short and
     # honest (`policy.excluded_counts`), never handed to the live crawl to
     # find more of what the user excluded.
-    if (not (clinical and rows) and not has_muse_result
+    specialist_rows = (clinical and rows) or (hr_systems and any(
+        _hr_systems_role(r.get("title") or "") for r in rows))
+    if (not specialist_rows and not has_muse_result
             and sum(bool(r.get("geo_us", True)) for r in rows) + policy_dropped < MIN_ROWS):
         logger.info("inventory_feed: %s slice too thin (%d < %d) - deferring to crawl",
                     source, len(rows) + policy_dropped, MIN_ROWS)
@@ -1622,6 +1643,16 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
         preferred = re.compile(pattern, re.I) if pattern else None
 
         def _in_family(row: Dict[str, Any]) -> bool:
+            if hr_systems:
+                title = row.get("title") or ""
+                if _hr_systems_role(title):
+                    return True
+                # Keep supported HR alternatives available behind Related.
+                if fit_score.classify_role(title) == "hr" and _supported_match(row, require_alignment=True):
+                    row["related_opportunity"] = True
+                    row["related_reason"] = "This HR role is outside your requested HR systems specialty."
+                    return True
+                return False
             if id(row) in physical_duties:
                 return _supported_match(row)
             if clinical:
