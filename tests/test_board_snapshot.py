@@ -95,6 +95,14 @@ class TestLoad:
         assert out["available"] is False and out["fresh"] is False
         assert out["sources"] == {"workday": None, "careers": None, "mncs": None}
 
+    def test_preview_must_never_replace_a_completed_tab(self):
+        _store(_payload())
+        sig = bs.signature(bs.params_of(_payload()))
+        partial = dict(_result(1), preview=True)
+        assert not bs.save_from_scan(_payload(), bs.SOURCES["careers"], partial)
+        bs.save(USER, "careers", sig, partial, built_by="refresh")
+        assert bs.load(_payload(), now=NOW)["sources"]["careers"] == _result()
+
     def test_all_three_recent_tabs_are_fresh(self):
         _store(_payload(), built_at=NOW - timedelta(minutes=20))
         out = bs.load(_payload(), now=NOW)
@@ -271,6 +279,46 @@ class TestRoutes:
         body = {k: v for k, v in _payload().items() if k != "board"}
         body["user_email"] = OTHER
         assert call("/api/jobs/board/snapshot", body).get_json()["available"] is False
+
+    def test_cold_preview_is_opt_in_tied_to_token_and_never_saved(self, call, monkeypatch):
+        from services import board_preview
+        seen = []
+
+        def preview(payload):
+            seen.append(payload)
+            return {"careers": _result()}
+
+        monkeypatch.setattr(board_preview, "build", preview)
+        body = _payload(user_email=OTHER)
+        for value in (False, "true"):
+            assert not call("/api/jobs/board/snapshot", dict(body, include_preview=value)).get_json()["available"]
+        reply = call("/api/jobs/board/snapshot", dict(body, include_preview=True)).get_json()
+        assert reply["available"] and reply["preview"] and not reply["fresh"]
+        assert reply["built_at"] is None and reply["age_seconds"] is None
+        assert reply["sources"] == {"careers": _result(), "mncs": None, "workday": None}
+        assert len(seen) == 1 and seen[0]["user_email"] == USER
+        assert current_db()[bs.SNAPSHOTS].count_documents({}) == 0
+        assert "include_preview" not in current_db()[bs.REQUESTS].find_one({"_id": USER})["params"]
+
+    def test_preview_failure_does_not_break_normal_miss(self, call, monkeypatch):
+        from services import board_preview
+
+        def unavailable(payload):
+            raise TimeoutError()
+
+        monkeypatch.setattr(board_preview, "build", unavailable)
+        reply = call("/api/jobs/board/snapshot", _payload(include_preview=True)).get_json()
+        assert not reply["available"] and not reply["fresh"] and not reply.get("preview")
+
+    def test_preview_not_attempted_for_normal_reads(self, call, monkeypatch):
+        from services import board_preview
+        monkeypatch.setattr(board_preview, "build", lambda payload: pytest.fail("unexpected preview"))
+        assert not call("/api/jobs/board/snapshot", {"titles": [], "include_preview": True}).get_json()["available"]
+        payload = _payload()
+        for keys in (("workday",), tuple(bs.SOURCES)):
+            _store(payload, keys=keys, built_at=datetime.now(timezone.utc))
+            data = call("/api/jobs/board/snapshot", dict(payload, include_preview=True)).get_json()
+            assert data["available"] and data["fresh"] == (len(keys) == 3) and not data.get("preview")
 
     def test_a_for_you_scan_records_its_request(self, call, monkeypatch):
         monkeypatch.setattr(rs.ResumeService, "invoke_async", staticmethod(lambda *a, **k: None))
