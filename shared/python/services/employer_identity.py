@@ -119,7 +119,7 @@ def _catalog_names() -> Dict[Tuple[str, str], str]:
     try:
         from services.mnc_catalog import MNC_CATALOG
         for r in MNC_CATALOG:
-            put(r.get("ats"), r.get("slug"), r.get("display_name"))
+            put(r.get("ats"), r.get("tenant") or r.get("slug"), r.get("display_name"))
     except Exception:  # pragma: no cover
         pass
     return out

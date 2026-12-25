@@ -161,7 +161,7 @@ def _company_dict(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "display_name": row["display_name"],
         "ats": ats,
-        "slug": row["slug"],
+        "slug": (row.get("tenant") or row["slug"]) if engine == "career_pages" else row["slug"],
         "industry": row["sector"],
         "host": row.get("host", ""),
         "extra": row.get("extra") or {},

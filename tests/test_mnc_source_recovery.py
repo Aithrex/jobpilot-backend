@@ -77,15 +77,36 @@ def test_metered_diagnostics_are_sanitized_and_cached(search, monkeypatch, mock_
         search()
 
 
-def test_sap_official_sitemap_is_pinned():
+def test_sap_public_board_replaces_denied_sitemap():
+    from services import employer_identity
     from services import job_ingest_worker as worker
-    from services.ats_providers.job_sitemap import JobSitemapProvider
 
-    seed, = [s for s in worker._load_seed_members(worker.SOURCE_CAREER)
-             if s["vendor"] == "job_sitemap" and s["tenant"] == "sap"]
-    assert seed["host"] == "jobs.sap.com" and seed["host"] in worker._DIRECT_CAREER_HOSTS
-    assert seed["extra"]["sitemaps"] == ["https://jobs.sap.com/en/jobs/sitemap.xml"]
-    assert seed["extra"]["requisition_ids"]
-    ep = worker._endpoint_from_member(seed)
-    assert JobSitemapProvider._job_path(ep).search("/en/jobs/744000000000000/engineer/")
-    assert not JobSitemapProvider._job_path(ep).search("/en/jobs/search")
+    member, = [m for m in worker._load_career_members() if m["display_name"] == "SAP"]
+    assert worker._identity_of(member) == ("smartrecruiters", "sapitbusinesssysteme", "")
+    assert worker._endpoint_from_member(member).tenant == "sapitbusinesssysteme"
+    assert employer_identity._catalog_names()[("smartrecruiters", "sapitbusinesssysteme")] == "SAP"
+    assert not any(s["vendor"] == "job_sitemap" and s["tenant"] == "sap"
+                   for s in worker._load_seed_members(worker.SOURCE_CAREER))
+
+
+def test_sap_company_filter_keeps_slug_and_fetches_real_tenant_without_paid_api(monkeypatch):
+    from services import career_pages_service as pages
+
+    row, = [r for r in mnc.MNC_CATALOG if r["slug"] == "sap"]
+    assert not mnc.is_paid_source(row)
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"content": [
+            {"id": "744000168797789", "name": "Analytics Engineering iXp Intern"}]})
+
+    monkeypatch.setattr(pages._SESSION, "get", get)
+    job, = mnc._fetch_board(row)
+    assert len(calls) == 1 and "/companies/SAPITBusinessSysteme/postings?" in calls[0]
+    assert job["tenant"] == "SAPITBusinessSysteme" and job["company"] == "SAP"
+    assert job["apply_link"] == "https://jobs.smartrecruiters.com/SAPITBusinessSysteme/744000168797789"
+    monkeypatch.setattr(mnc, "_held_cache", {"at": 0., "slugs": None})
+    monkeypatch.setattr(mnc, "inventory_groups", lambda now: [
+        {"_id": {"s": "career-pages", "t": job["tenant"]}, "c": mnc.INVENTORY_HELD_MIN}])
+    assert "sap" in mnc.inventory_held_slugs()
