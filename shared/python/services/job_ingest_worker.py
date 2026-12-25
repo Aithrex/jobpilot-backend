@@ -687,6 +687,13 @@ def _load_career_members() -> List[Dict[str, Any]]:
 # reports that as a configuration gap rather than pretending the employer has no
 # openings. A seed here would be a member that can only ever return zero.
 _SEED_ENDPOINTS: Tuple[Dict[str, Any], ...] = (
+    # SAP's official English sitemap, 2026-12-25. 1,588 URLs and three
+    # sampled JobPostings with employer, requisition, date and location.
+    # SAP's old SuccessFactors search no longer serves these vacancies.
+    {"vendor": "job_sitemap", "tenant": "sap", "host": "jobs.sap.com",
+     "display_name": "SAP", "industry": "tech",
+     "extra": {"requisition_ids": True, "job_path": r"^/en/jobs/\d+/[^/]+/?$",
+               "sitemaps": ["https://jobs.sap.com/en/jobs/sitemap.xml"]}},
     # Snap publishes a complete list on /jobs. Its sitemap links redirect to /404.
     {"vendor": "job_sitemap", "tenant": "snapchat", "host": "careers.snap.com",
      "display_name": "Snap Inc.", "industry": "tech", "extra": {"requisition_ids": True}},
@@ -3609,7 +3616,9 @@ def _reread_stored(src: str, pending: List[Tuple[Dict[str, Any], str]], *,
         sjid = existing.get("source_job_id") or ""
         ch = existing.get("content_hash") or ""
         try:
-            reusable = inv.find_parsed_requirements(ch)
+            # A targeted skill/level reread needs the original text even
+            # when the old parse carries a compatible extractor version.
+            reusable = None if existing.get("_refresh_skills") else inv.find_parsed_requirements(ch)
             if reusable and inv.mark_requirements_parsed(src, sjid, ch, reusable, now=now):
                 counts["reread_reused"] += 1
                 continue

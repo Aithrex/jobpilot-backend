@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.26"
+FIT_SCORE_VERSION = "fit-v2.27"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,7 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -266,6 +266,17 @@ def content_hash(jd_text: Any, title: Any = "") -> str:
 # ---------------------------------------------------------------------------
 
 SKILL_LEXICON: Dict[str, List[str]] = {
+    # Coding systems and duties, never a claim of professional licensure.
+    "icd-10-cm": ["icd-10-cm", "icd-10 cm", "icd 10 cm", "icd10cm"],
+    "icd-10-pcs": ["icd-10-pcs", "icd-10 pcs", "icd 10 pcs", "icd10pcs"],
+    "icd-10": ["icd-10", "icd 10", "icd10"],
+    "hcpcs": ["hcpcs", "healthcare common procedure coding system"],
+    "medical coding": ["medical coding", "inpatient coding", "outpatient coding"],
+    "coding audits": ["coding audit", "coding audits", "medical coding audits", "coding compliance"],
+    "medical terminology": ["medical terminology"],
+    "cpt coding": ["current procedural terminology"],
+    "drg coding": ["ms-drg", "ms-drgs", "diagnosis related groups", "diagnosis-related groups"],
+    "hcc coding": ["hierarchical condition categories", "hierarchical condition category"],
     # --- programming languages -------------------------------------------
     "python": ["python"],
     "java": ["java"],
@@ -758,7 +769,12 @@ def canonical_stored_skill(value: str) -> str:
 
 # Ultra-short skills cannot use plain word boundaries ("go" is in "go to
 # market", "r" is everywhere). They are matched only next to a domain cue.
+_CODE_CUE = re.compile(r"\b(?:icd[ -]?10|hcpcs|medical coding|procedure codes?|medical billing|"
+                       r"coding guidelines|inpatient coding|risk adjustment|coding audits?|modifiers?)\b")
 _SHORT_SKILLS: Dict[str, Tuple[re.Pattern, re.Pattern]] = {
+    "cpt coding": (re.compile(r"\bcpt\b"), _CODE_CUE),
+    "hcc coding": (re.compile(r"\bhccs?\b"), re.compile(_CODE_CUE.pattern + r"|\bhcc coding\b")),
+    "drg coding": (re.compile(r"\bdrgs?\b"), re.compile(_CODE_CUE.pattern + r"|\bdrg (?:coding|validation)\b")),
     "patient assessment": (
         re.compile(r"\btriage\b"),
         re.compile(r"\b(?:patients?|nurs(?:e|ing)|emergency room|emergency department|clinical care|vital signs)\b"),
@@ -887,6 +903,8 @@ def find_skills(text: str) -> List[str]:
             continue
         for m in rx.finditer(blob):
             window = blob[max(0, m.start() - _SHORT_WINDOW): m.end() + _SHORT_WINDOW]
+            if canon == "cpt coding" and re.search(r"\b(?:f-?1|opt|visa|sponsorship|student)\b", window):
+                continue
             if cue.search(window):
                 seen.add(canon)
                 out.append(canon)
@@ -1480,6 +1498,10 @@ def engineering_specialty(title: str, body: str = "") -> Optional[str]:
         return "general_software"
     if "engineer" not in title or _UNAMBIGUOUS_SOFTWARE_HEAD.search(title):
         return None
+    if re.search(r"\bdistribution (?:planning )?engineer\b", title) and re.search(
+            r"\b(?:distributed energy resources?|electric vehicle infrastructure|"
+            r"electric distribution|power flow|electric grid)\b", body):
+        return "physical_engineering"
     if body and INDUSTRIAL_CANDIDATE.fullmatch(title.strip()):
         if (re.search(r"\b(?:avionics|fracas|mil-std-\d+|machining|cnc|electromechanical)\b", body)
                 and re.search(r"\b(?:failure analysis|failure reporting|cad|reliability testing|"
@@ -1525,6 +1547,17 @@ _HR_PLATFORM_ROLE = re.compile(
     r"|\b(?:solutions? manager|analyst|specialist|lead)[, -]+(?:hr technology|people systems|hris)\b")
 
 
+_POWER_ROLE = re.compile(
+    r"\b(?:(?:electric(?:al)?|dc) distribution|transmission line|grid resilience|"
+    r"power (?:station|generation)|i\s*&\s*c|instrumentation (?:and |& )?controls?)"
+    r"(?: (?:design|hardware|fossil|reliability|systems?)){0,3} engineer(?:ing)?\b")
+
+
+def _power_engineering_title(blob: str) -> bool:
+    return bool(_POWER_ROLE.search(blob) and not re.search(
+        r"\b(?:software|civil|mechanical|structural|sales|network|security|cloud|data) engineer", blob))
+
+
 def classify_role(text: Any) -> Optional[str]:
     """Role family for a title (or a short blob). Returns None when nothing
     matches. It NEVER falls back to software_engineering: defaulting an
@@ -1542,6 +1575,8 @@ def classify_role(text: Any) -> Optional[str]:
         return None
     if len(blob) <= 180 and _HR_PLATFORM_ROLE.search(blob):
         return "hr"
+    if len(blob) <= 180 and _power_engineering_title(blob):
+        return "hardware_engineering"
     if re.fullmatch(r"(?:(?:senior|sr\.?|assistant) )?manager[,\s-]+corporate finance", blob.strip()):
         return "finance"
     if "coder" in blob:
@@ -2112,7 +2147,32 @@ def level_from_signals(title: Any, *, description: Any = "",
     return _read_level(title, description, required_years, employer).level
 
 
+def _engineering_entry_route(title, body):
+    """Do not impose senior requirements on a separate advertised junior route."""
+    if not re.search(r"\bengineer\b", title) or not re.search(
+            r"\b(?:i\s*/\s*ii|entry[ ,/-]+(?:staff|senior)|associate\s*[-–]\s*principal)\b", title):
+        return None
+    section = re.search(r"(?m)^[ \t]*(?:engineer i|entry engineer level|"
+                        r"engineer(?:/engineering technologist)? associate)\b", body)
+    if not section:
+        return None
+    block = re.split(r"(?m)^\s*(?:engineer ii|(?:staff|senior|principal) engineer|"
+                     r"engineer/engineering technologist|similar jobs|related jobs)\b",
+                     body[section.end():section.end() + 550], maxsplit=1)[0]
+    if re.search(r"\bentry[ -]level position for new graduates\b", block):
+        return jd_level_evidence.Evidence("entry", 0)
+    match = re.search(r"(?<![\d.])0(\s*[-–]\s*2|\+)?\s+years? (?:of )?"
+                      r"(?:relevant )?(?:engineering )?experience\b", block)
+    if match:
+        return jd_level_evidence.Evidence("entry", 0, 2 if "2" in (match[1] or "") else None)
+    return None
+
+
 def _read_level(title, description, required_years, employer=None):
+    if description and "engineer" in str(title).lower():
+        route = _engineering_entry_route(_norm(title), _norm(description))
+        if route:
+            return route
     primary = _primary_level(title, description=description, required_years=required_years,
                              employer=employer)
     if primary or not description:
@@ -3837,6 +3897,12 @@ def legacy_specialties(texts: Iterable[Any]) -> Set[str]:
         blob = _norm(text)
         if not blob.strip():
             continue
+        if _power_engineering_title(blob):
+            found.add("electrical")
+        # An employer or division suffix such as "… Power Engineering"
+        # is not evidence against an explicit structural or civil role.
+        if re.search(r"\b(?:civil|structural|geotechnical|mechanical) engineer", blob):
+            blob = re.sub(r"\bpower engineering\b", "", blob)
         for specialties in _LEGACY_SPECIALTIES.values():
             for name, pattern in specialties:
                 if pattern.search(blob):

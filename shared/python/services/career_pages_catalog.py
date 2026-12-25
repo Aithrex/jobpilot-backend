@@ -184,6 +184,11 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Rocketship Public Schools", "ats": "lever", "slug": "rocketship", "industry": "education"},
     {"display_name": "Mach Industries", "ats": "greenhouse", "slug": "machindustries", "industry": "manufacturing"},
     {"display_name": "Hadrian", "ats": "ashby", "slug": "hadrian-automation", "industry": "manufacturing"},
+    # Confirmed via the employers' own embedded Greenhouse boards and Jobs APIs.
+    # https://criticalfacilitygroup.com/careers/
+    {"display_name": "Critical Facility Group", "ats": "greenhouse", "slug": "criticalfacilitygroup", "industry": "energy"},
+    # https://www.hanwhaenergyusa.com/careers/ also links another division.
+    {"display_name": "Hanwha Energy USA", "ats": "greenhouse", "slug": "hanwhaenergyusa", "industry": "energy"},
     {"display_name": "Clover Health", "ats": "greenhouse", "slug": "cloverhealth", "industry": "healthtech"},
     {"display_name": "Coalition", "ats": "greenhouse", "slug": "coalition", "industry": "insurance"},
     {"display_name": "Cockroach Labs", "ats": "greenhouse", "slug": "cockroachlabs", "industry": "tech"},
@@ -511,6 +516,10 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Block (Square)", "ats": "greenhouse", "slug": "block", "industry": "fintech"},
     {"display_name": "Bosch Group", "ats": "smartrecruiters", "slug": "BoschGroup", "industry": "manufacturing_automotive"},
     {"display_name": "Chainlink Labs", "ats": "smartrecruiters", "slug": "ChainlinkLabs", "industry": "tech"},
+    # https://careers.smartrecruiters.com/CoffmanEngineersInc links to coffman.com.
+    {"display_name": "Coffman Engineers", "ats": "smartrecruiters", "slug": "CoffmanEngineersInc", "industry": "consulting"},
+    # https://www.keenfinity-group.com/xc/en/careers/ embeds this company_code.
+    {"display_name": "Keenfinity", "ats": "smartrecruiters", "slug": "Keenfinity", "industry": "manufacturing_automotive"},
     {"display_name": "City and County of San Francisco", "ats": "smartrecruiters", "slug": "CityAndCountyOfSanFrancisco1", "industry": "other"},
     {"display_name": "City of New York", "ats": "smartrecruiters", "slug": "CityOfNewYork", "industry": "other"},
     {"display_name": "City of Philadelphia", "ats": "smartrecruiters", "slug": "CityOfPhiladelphia", "industry": "other"},

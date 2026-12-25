@@ -72,15 +72,18 @@ def test_coding_search(monkeypatch):
         ("Coder - Admin", "coding compliance"), ("Coder I", "clinical documentation"),
         ("Coder - Admin", "software development"), ("Coder II", "health insurance"),
         ("Coder - Software Engineer", "clinical documentation"),
+        ("Coder II", "icd-10-cm"),
+        ("Coder II", "software development and medical coding"),
     ], 10):
         posting = db.job_postings.find_one({"job_id": "0"}, {"_id": 0})
         posting.update(job_id=str(i), source_job_id=str(i), title_raw=title,
                        canonical_url=f"https://example.test/jobs/{i}")
-        posting["requirements"].update(role_family="legal", industries=["healthcare"],
+        # The cloned auditor has actual ICD/HCPCS evidence. Isolate each case.
+        posting["requirements"].update(role_family="legal", industries=["healthcare"], required_skills=[],
                                        jd={"additional_skills": [extra]})
         db.job_postings.insert_one(posting)
     rows = inventory_feed.build_feed("workday", payload)["jobs"]
-    assert {r["job_id"] for r in rows} == {"0", "10", "11"}
+    assert {r["job_id"] for r in rows} == {"0", "10", "11", "15"}
     assert all(r["fit"]["role_alignment"]["tier"] != "unrelated" for r in rows)
     db.user_preferences.insert_one({"user_email": email, "experience_level": "Senior"})
     assert experience_view.for_user(email)["levels"] == ["senior"]

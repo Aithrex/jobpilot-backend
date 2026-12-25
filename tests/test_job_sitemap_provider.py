@@ -197,7 +197,7 @@ def test_generated_own_sites_are_career_pages_seeds():
         "jobs.parsons.com", "www.ericksonseniorlivingcareers.com", "careers.ineos.com",
         "www.vanguardjobs.com", "careers.remitly.com", "jobs.clevelandclinic.org",
         "careers.clevelandcliffs.com", "careers.dxc.com",
-        "careers.regeneron.com",
+        "careers.regeneron.com", "jobs.sap.com",
     }
     for row in WORKDAY_OWN_SITES:
         assert row["extra"].get("requisition_ids") is True
