@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.24"
+FIT_SCORE_VERSION = "fit-v2.25"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,7 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", "fit-v2.23", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", "fit-v2.24", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1480,6 +1480,11 @@ def engineering_specialty(title: str, body: str = "") -> Optional[str]:
         return "general_software"
     if "engineer" not in title or _UNAMBIGUOUS_SOFTWARE_HEAD.search(title):
         return None
+    if body and INDUSTRIAL_CANDIDATE.fullmatch(title.strip()):
+        if (re.search(r"\b(?:avionics|fracas|mil-std-\d+|machining|cnc|electromechanical)\b", body)
+                and re.search(r"\b(?:failure analysis|failure reporting|cad|reliability testing|"
+                              r"manufacturing processes|environmental testing)\b", body)):
+            return "physical_engineering"
     if re.search(r"\banalog (?:ic )?design engineering\b", title):
         return "analog_mixed_signal"
     if re.search(r"\b(power applications engineer|applications engineer\W+power)\b", title):
@@ -1494,6 +1499,11 @@ def engineering_specialty(title: str, body: str = "") -> Optional[str]:
             r"analog circuits?|device electrical fail|lidar|power system design|rf cascade", body):
         return "hardware_engineering"
     return None
+
+
+INDUSTRIAL_CANDIDATE = re.compile(
+    r"(?:(?:senior|sr\.?|junior|jr\.?|lead|principal|staff) )?"
+    r"(?:reliability|design (?:and|&) prototyping) engineer(?: [1-5iv]+)?")
 
 
 def _specialty_family(specialty: str) -> str:
@@ -1516,6 +1526,8 @@ def classify_role(text: Any) -> Optional[str]:
     blob = _INTRAWORD_HYPHEN.sub(" ", _norm(text))
     if not blob.strip():
         return None
+    if re.fullmatch(r"(?:(?:senior|sr\.?|assistant) )?manager[,\s-]+corporate finance", blob.strip()):
+        return "finance"
     if "coder" in blob:
         blob = re.sub(r"\bcoder\s*[-,:/]\s*(inpatient|outpatient)\b", r"coder \1", blob)
     specialty = engineering_specialty(blob)

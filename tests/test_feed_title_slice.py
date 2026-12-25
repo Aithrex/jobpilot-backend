@@ -57,6 +57,21 @@ def _ids(rows):
     return {d["source_job_id"] for d in rows}
 
 
+def test_recover_short_industrial_and_finance_titles_from_duties():
+    from services import fit_score, inventory_feed
+    signals = ["avionics", "failure reporting", "failure analysis"]
+    physical = "Senior Reliability Engineer"
+    assert fit_score.engineering_specialty(physical.lower(), " ".join(signals)) == "physical_engineering"
+    assert fit_score.engineering_specialty("site reliability engineer", " ".join(signals)) is None
+    assert fit_score.classify_role("Manager, Corporate Finance") == "finance"
+    assert fit_score.classify_role("Software Engineer, Corporate Finance") == "software_engineering"
+    for title, duties in [(physical, signals), ("Design and Prototyping Engineer", ["cad", "machining"])]:
+        req = {"role_family": "hr", "jd": {"additional_skills": duties}}
+        assert inventory_feed._physical_duties(title, req)
+        assert not inventory_feed._physical_duties(title, {"jd": {"additional_skills": ["monitoring"]}})
+        assert not inventory_feed._physical_duties("Cloud Reliability Engineer", req)
+
+
 def test_titled_postings_beyond_a_full_window_are_retrieved(db):
     _seed(db)
     window = _window()
