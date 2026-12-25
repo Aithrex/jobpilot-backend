@@ -2794,6 +2794,9 @@ def find_parsed_requirements(content_hash: str) -> Optional[Dict[str, Any]]:
     return (doc or {}).get("requirements")
 
 
+MAX_TITLE_PATTERN = 8000
+
+
 def find_active_fresh(
     *,
     role_family: Optional[str] = None,
@@ -2812,7 +2815,7 @@ def find_active_fresh(
     projection: Optional[Dict[str, Any]] = None,
     limit: int = 60,
     include_undated: bool = False,
-    title_pattern: Optional[str] = None,
+    title_pattern: Optional[str | List[str]] = None,
     role_specialties: Optional[Iterable[str]] = None,
     duty_families: Optional[Iterable[str]] = None,
     exclude_families: Optional[Iterable[str]] = None,
@@ -2821,7 +2824,7 @@ def find_active_fresh(
 ) -> List[Dict[str, Any]]:
     """THE retrieval path: active + fresh, optionally by role family.
 
-    `title_pattern` is a case-insensitive regex on `title_raw`, applied as a
+    `title_pattern` is one or more case-insensitive regexes on `title_raw`, applied as a
     FILTER on top of the indexed shape below - pass it with `role_families`
     so the index still bounds what is examined (`inventory_feed._title_slice`
     builds it from re.escape()d phrases, so user text is never an operator).
@@ -2972,8 +2975,18 @@ def find_active_fresh(
     if duty_families:
         query["requirements.duty_families"] = {
             "$exists": True, "$in": [_safe_family(f) for f in duty_families][:20]}
-    if isinstance(title_pattern, str) and title_pattern:
-        query["title_raw"] = {"$regex": title_pattern[:8000], "$options": "i"}
+    if title_pattern:
+        patterns = [title_pattern] if isinstance(title_pattern, str) else title_pattern
+        if not isinstance(patterns, list) or not all(
+                isinstance(p, str) and 0 < len(p) <= MAX_TITLE_PATTERN for p in patterns):
+            raise ValueError("invalid inventory title pattern")
+        choices = [{"title_raw": {"$regex": p, "$options": "i"}} for p in patterns]
+        if len(choices) == 1:
+            query.update(choices[0])
+        else:
+            # One ordered, limited read. An attainable seniority filter can
+            # already have its own $or, which must remain in force.
+            query["$and"] = [{"$or": choices}]
 
     proj = projection or _CARD_PROJECTION
     lim = max(1, int(limit))

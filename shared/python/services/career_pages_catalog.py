@@ -177,6 +177,13 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Clearway Energy", "ats": "greenhouse", "slug": "clearwayjobs", "industry": "energy"},
     {"display_name": "ClickHouse", "ats": "ashby", "slug": "clickhouse", "industry": "tech"},
     {"display_name": "Cloudflare", "ats": "greenhouse", "slug": "cloudflare", "industry": "tech"},
+    # Employer-linked public boards, checked against listing APIs 2026-12-25.
+    # The Luminis careers site's Apply links use this exact Greenhouse tenant.
+    {"display_name": "Luminis Health", "ats": "greenhouse", "slug": "luminishealth", "industry": "healthcare"},
+    {"display_name": "Fathom", "ats": "ashby", "slug": "fathom", "industry": "healthtech"},
+    {"display_name": "Rocketship Public Schools", "ats": "lever", "slug": "rocketship", "industry": "education"},
+    {"display_name": "Mach Industries", "ats": "greenhouse", "slug": "machindustries", "industry": "manufacturing"},
+    {"display_name": "Hadrian", "ats": "ashby", "slug": "hadrian-automation", "industry": "manufacturing"},
     {"display_name": "Clover Health", "ats": "greenhouse", "slug": "cloverhealth", "industry": "healthtech"},
     {"display_name": "Coalition", "ats": "greenhouse", "slug": "coalition", "industry": "insurance"},
     {"display_name": "Cockroach Labs", "ats": "greenhouse", "slug": "cockroachlabs", "industry": "tech"},

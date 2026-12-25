@@ -87,3 +87,44 @@ def test_title_phrases_drop_seniority_and_lone_generic_nouns():
     assert inventory_feed.title_phrases(
         ["Senior Data Engineer II", "Engineer", "DevOps Engineer", "devops engineer"]
     ) == ["data engineer", "devops engineer"]
+
+
+def test_full_personalized_list_keeps_first_and_last_target_with_filters(db, monkeypatch):
+    # A saved board can have 40 titles plus 12 distinct declared roles.
+    # Multiple words expand into a large regex even with ordinary, short titles.
+    titles = [f"{tool} {role}" for tool in ("Cloud", "Mobile", "Application", "Network")
+              for role in ("Security Engineer", "Support Engineer", "Support Analyst",
+                           "Reliability Engineer", "Data Engineer", "Platform Developer",
+                           "Systems Engineer", "Operations Engineer", "Solutions Architect",
+                           "Security Analyst", "Infrastructure Specialist", "Test Engineer",
+                           "Automation Engineer")]
+    monkeypatch.setattr(experience_view, "for_user", lambda _: {"levels": ["mid"], "years": 4})
+    for i, title in enumerate([titles[0], titles[-1], "Mobile Systems Engineer",
+                               "Cloud Technical Security Engineer", titles[0], titles[-1]]):
+        db.job_postings.insert_one({
+            "job_id": str(i), "source_job_id": str(i), "status": "active", "cost_class": "free",
+            "role_family": "other", "title_raw": title, "source": "workday",
+            "tenant": "elsewhere" if i == 4 else "target", "seniority": "staff" if i == 5 else "mid",
+            "posted_at": None if i == 1 else NOW, "first_seen_at": NOW,
+            "posted_at_confidence": inv.CONFIDENCE_UNKNOWN if i == 1 else "exact",
+        })
+    _, extra = inventory_feed._personal_candidates(
+        titles, ["operations"], "user@example.test", source="workday", tenants=["target"])
+    assert _ids(extra) == {"0", "1", "2"}
+
+
+def test_many_title_patterns_share_one_result_limit_and_keep_literal_metacharacters(db):
+    import re
+
+    titles = [f"Platform{n} Quality Assurance Engineer" for n in range(40)] + ["C++ Tools Engineer"]
+    patterns = inventory_feed.title_patterns(titles, cap=52)
+    assert len(patterns) > 1
+    assert all(len(p) <= inv.MAX_TITLE_PATTERN for p in patterns)
+    pattern = re.compile(inventory_feed.title_pattern(titles, cap=52), re.I)
+    assert all(pattern.search(t) for t in titles)
+    assert not pattern.search("C Tools Engineer")
+    for i, title in enumerate((titles[0], titles[-1], "C Tools Engineer")):
+        _post(str(i), title, 3 - i)
+    db.job_postings.update_many({}, {"$set": {"status": "active"}})
+    rows = inv.find_active_fresh(title_pattern=patterns, source="workday", limit=1)
+    assert _ids(rows) == {"1"}

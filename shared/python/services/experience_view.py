@@ -131,6 +131,12 @@ def for_user(user_email: str) -> Dict[str, Any]:
                  ((asset.get("structured") or {}).get("experience") or [])
                  if isinstance(e, dict)])
         view = resolve(preference, years, early_career=early_career)
+        # Hospital coding ladders use I/II and specialist titles even for
+        # experienced coders. Only adjust inferred defaults, never a stated level.
+        if rid and not preference and view["levels"] == ["senior"] and any(
+                fit_score.classify_role(e.get("title")) == "medical_coding"
+                for e in (asset.get("structured") or {}).get("experience") or [] if isinstance(e, dict)):
+            view["levels"] = ["entry", "mid", "senior"]
         targets = prefs.get("target_roles")
         if isinstance(targets, list) and any(
                 re.search(r"\b(?:interns?|internships?|co[ -]?op)\b", t, re.I)

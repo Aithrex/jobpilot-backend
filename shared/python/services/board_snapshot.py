@@ -334,6 +334,8 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
 
     payload = dict(params, user_email=email, board=BOARD_FOR_YOU, force_refresh=False)
     report: Dict[str, Any] = {}
+    inventory_tabs = {}
+    build_seconds = 0.0
     for key, job_type in SOURCES.items():
         started = time.monotonic()
         try:
@@ -348,6 +350,8 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
             save(email, key, sig, result, built_by="refresh", seconds=took)
             report[key] = len(result.get("jobs") or [])
             if key in {"careers", "workday"}:
+                inventory_tabs[key] = result.get("jobs") or []
+                build_seconds += took
                 try:
                     from services import opportunity_recall
                     opportunity_recall.audit(email, key, result.get("jobs") or [])
@@ -356,6 +360,11 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
                                    key, type(exc).__name__)
         else:
             report[key] = "empty"
+    try:
+        from services import discovery_health
+        discovery_health.review_board(_db(), email, sig, params, inventory_tabs, build_seconds)
+    except Exception as exc:
+        logger.warning("board delivery audit unavailable error=%s", type(exc).__name__)
     return report
 
 
@@ -522,6 +531,11 @@ def refresh_due(*, budget_seconds: float = 540.0,
     db = _db()
     _ensure_indexes(db)
     cutoff = now - timedelta(days=ACTIVE_DAYS)
+    try:
+        from services import discovery_health
+        discovery_health.review_catalog(db, now)
+    except Exception as exc:
+        logger.warning("catalog review unavailable error=%s", type(exc).__name__)
     due: List[Dict[str, Any]] = []
     for req in db[REQUESTS].find({"requested_at": {"$gte": cutoff}}).sort("requested_at", -1):
         params = req.get("params") or {}

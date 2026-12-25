@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.23"
+FIT_SCORE_VERSION = "fit-v2.24"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,7 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1015,6 +1015,20 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
         "field service technician", "it specialist", "systems support",
         "technical specialist", "application support", "sccm", "endpoint",
     ],
+    # Never classify a bare "coder", "CDI" (also a French contract) or
+    # "auditor" as healthcare. Longer phrases win over the finance noun.
+    "medical_coding": [
+        "medical coding", "medical coder", "medical records coder", "him coder",
+        "inpatient coder", "outpatient coder", "inpatient coding", "outpatient coding",
+        "certified coder", "coder outpatient", "coder inpatient", "clinical documentation quality reviewer",
+        "professional fee coder", "facility coder", "hcc coder", "hcc coding",
+        "risk adjustment coder", "risk adjustment coding", "risk adjustment analyst",
+        "coding auditor", "coding specialist", "coding compliance auditor",
+        "coding quality auditor", "coding data quality auditor", "coding quality analyst",
+        "drg validator", "drg reviewer", "drg validation", "drg coding",
+        "clinical documentation integrity", "clinical documentation improvement",
+        "clinical documentation specialist", "cdi specialist",
+    ],
     "nursing": [
         "nurse", "registered nurse", " rn ", "lpn", "lvn", "cna",
         "nurse practitioner", "charge nurse", "clinical nurse", "staff nurse",
@@ -1502,6 +1516,8 @@ def classify_role(text: Any) -> Optional[str]:
     blob = _INTRAWORD_HYPHEN.sub(" ", _norm(text))
     if not blob.strip():
         return None
+    if "coder" in blob:
+        blob = re.sub(r"\bcoder\s*[-,:/]\s*(inpatient|outpatient)\b", r"coder \1", blob)
     specialty = engineering_specialty(blob)
     if specialty:
         return _specialty_family(specialty)
@@ -2389,6 +2405,21 @@ _WORKAUTH_RESUME_NEEDS = re.compile(
     r"(require[sd]? sponsorship|need sponsorship|visa sponsorship required|"
     r"f-1 opt|f1 opt|(?<![a-z])opt(?![a-z])|(?<![a-z])cpt(?![a-z])|"
     r"h-?1b (?:visa|transfer|required)|student visa)")
+
+
+def resume_needs_sponsorship(text: str) -> bool:
+    """CPT also means Current Procedural Terminology in clinical records."""
+    text = text.lower()
+    for found in _WORKAUTH_RESUME_NEEDS.finditer(text):
+        if found.group() != "cpt":
+            return True
+        context = text[max(0, found.start() - 80):found.end() + 80]
+        if re.search(r"\b(?:f-?1|visa|student|work authorization|curricular practical training)\b", context):
+            return True
+        if not re.search(r"\b(?:hcpcs|icd[ -]?10|coding|modifiers?|procedure codes?|medical billing)\b", context):
+            return True
+    return False
+
 
 INDUSTRIES: Dict[str, List[str]] = {
     "healthcare": ["hospital", "clinic", "patient", "healthcare", "health care",
@@ -3611,7 +3642,7 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
         family = effective_role_family(reqs, job_title)
         technical = {"software_engineering", "devops", "data_engineering", "data_science",
                      "security", "qa"}
-        other = {"accounting", "legal", "sales", "retail", "nursing", "allied_health",
+        other = {"medical_coding", "accounting", "legal", "sales", "retail", "nursing", "allied_health",
                  "social_work", "admin", "customer_support", "hr", "marketing"}
         candidate = set(prof["families"])
         conflict = ((family in other and candidate <= technical) or
@@ -4452,7 +4483,7 @@ def _hard_constraints(reqs: Dict[str, Any], prof: Dict[str, Any],
                     "detail": "Check the employer's export authorization requirements. "
                               "The posting allows an authorization option."})
     elif reqs.get("work_authorization_restricted"):
-        if _WORKAUTH_RESUME_NEEDS.search(text):
+        if resume_needs_sponsorship(text):
             out.append({"type": "work_authorization", "status": "missing",
                         "hard_requirement": True,
                         "cap": CONSTRAINT_CAPS["work_authorization_conflict"],

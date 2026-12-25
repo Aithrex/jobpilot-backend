@@ -604,10 +604,14 @@ def _discipline_suggestions(structured_resume: Dict[str, Any]) -> Dict[str, Any]
                 flat_skills.extend(str(s) for s in v)
     elif isinstance(skills, list):
         flat_skills = [str(s) for s in skills]
-    label = f"{discipline.title()} Engineering"
+    clinical = discipline == "medical_coding"
+    label = "Medical Coding" if clinical else f"{discipline.title()} Engineering"
+    if clinical:
+        linkedin_phrases = plan["titles"][:8]
     return {
         "headline": label,
-        "rationale": (f"Your degree and experience are in {discipline} "
+        "rationale": ("These titles reflect medical coding and clinical documentation roles."
+                      if clinical else f"Your degree and experience are in {discipline} "
                       "engineering, so these are the titles that field is posted "
                       "under. Software and IT-support titles are excluded."),
         "linkedin_keyword_sets": linkedin_phrases[:8],
