@@ -500,7 +500,7 @@ def _refresh_evidence(db, now, deadline):
     # requirements for the entire inventory.
     upgrade = {
         "requirements.extractor_version": {"$lte": inv.EXTRACTOR_VERSION},
-        "requirements.score_version": {"$ne": fit_score.FIT_SCORE_VERSION},
+        "requirements.score_version": {"$nin": ["fit-v2.27", fit_score.FIT_SCORE_VERSION]},
     }
     # Give undated listings and stale interdisciplinary roles an independent
     # chance before a high-volume recent family fills every slot.

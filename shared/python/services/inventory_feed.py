@@ -715,6 +715,16 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         seniority = _requirements_level(doc.get("requirements"), doc.get("title_raw"),
                                         doc.get("employer_name")) or seniority
     requirements = doc.get("requirements") or None
+    if seniority == "entry" and not doc.get("level_evidence") and re.search(
+            r"\bi\s*&\s*c\b", doc.get("title_raw") or "", re.I):
+        from services import fit_score
+        # Correct a legacy entry marker only if a separate title grade
+        # contradicts it. Preserve independent body and provider evidence.
+        stated = fit_score.title_level(doc["title_raw"])
+        if stated and stated != "entry":
+            seniority = stated
+            if requirements:
+                requirements = dict(requirements, job_level=stated)
     if seniority == "mid" and "mgr" in str(doc.get("title_raw") or "").lower() and not doc.get("level_evidence"):
         from services import fit_score
         seniority = fit_score.abbreviated_manager_level(doc.get("title_raw"), seniority)

@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.27"
+FIT_SCORE_VERSION = "fit-v2.28"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,7 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", "fit-v2.27", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1042,6 +1042,7 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
         "professional fee coder", "facility coder", "hcc coder", "hcc coding",
         "risk adjustment coder", "risk adjustment coding", "risk adjustment analyst",
         "coding auditor", "coding specialist", "coding compliance auditor",
+        "coding denials auditor", "drg auditor", "clinical documentation quality & education specialist",
         "coding quality auditor", "coding data quality auditor", "coding quality analyst",
         "drg validator", "drg reviewer", "drg validation", "drg coding",
         "clinical documentation integrity", "clinical documentation improvement",
@@ -2048,6 +2049,10 @@ def title_level(title: Any) -> Optional[str]:
     # consulting experience)" read `senior` off the bare 3 (live, 2026-10-02).
     # `level_from_signals` still reads those years - as years.
     t = _YEARS_IN_TITLE.sub(" ", t)
+    # I&C is instrumentation and controls. Preserve any separate grade
+    # after the occupation, e.g. "I&C Engineer II".
+    if "&" in t:
+        t = re.sub(r"\bi\s*&\s*c\b", "instrumentation and controls", t)
     if "mgr" in t:
         t = re.sub(r"\bmgr\b\.?", "manager", t)
     # Demotions and promotions that the ordered scan below would get wrong.
