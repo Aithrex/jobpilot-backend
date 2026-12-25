@@ -339,6 +339,9 @@ def _neighbor_titles(families: Iterable[str]) -> str:
     if "medical_coding" in wanted:
         patterns.extend(re.escape(t) for t in fit_score.ROLE_FAMILIES["medical_coding"])
         patterns.append(r"coder\s*[-,:/]\s*(?:inpatient|outpatient)")
+        # Some hospitals use only the occupation and a grade or department.
+        # A candidate still needs evidence in the description below.
+        patterns.append(r"^coder")
     if "retail" in wanted:
         patterns.append(r"(?:grocery|dairy|bakery|frozen|produce|meat|deli|delicatessen|courtesy|"
                         r"floral|pay station|fresh) clerk|floral designer|stock assistant manager")
@@ -363,6 +366,22 @@ def _neighbor_titles(families: Iterable[str]) -> str:
             r"[ -]+(?:engineer(?:ing)?|developer|architect)|"
             r"(?:servicenow|python|java|salesforce|applications?)[ -]+developer")
     return r"\b(?:" + "|".join(patterns) + r")\b" if patterns else ""
+
+
+def _clinical_coder(title: str, requirements: Dict[str, Any]) -> bool:
+    """A short 'Coder' title alone cannot disambiguate software and healthcare."""
+    if not re.match(r"^coder\b", title.strip(), re.I):
+        return False
+    if "healthcare" not in (requirements.get("industries") or []):
+        return False
+    from services import fit_score
+    if fit_score.classify_role(title) is not None:
+        return False
+    jd = requirements.get("jd")
+    skills = (jd.get("additional_skills") or []) if isinstance(jd, dict) else []
+    return any(re.search(r"\b(?:clinical documentation|coding compliance|icd[- ]?10|hcpcs|medical records|"
+                         r"medical billing|medical coding|health information management)\b", str(s), re.I)
+               for s in [*skills, *(requirements.get("required_skills") or [])])
 
 
 def _senior_limit(view: Dict[str, Any]) -> Optional[int]:
@@ -1557,6 +1576,13 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     source, len(rows) + policy_dropped, MIN_ROWS)
         return None
 
+    clinical_duties = set()
+    if clinical:
+        for row in rows:
+            req = row.get("_requirements") or {}
+            if _clinical_coder(row.get("title") or "", req):
+                row["_requirements"] = dict(req, role_family="medical_coding")
+                clinical_duties.add(id(row))
     _score_rows(rows, user_email, skills, resume_years, profile=profile)
     if personalized:
         from services import experience_view
@@ -1576,7 +1602,7 @@ def build_feed(source: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]
             if clinical:
                 title = row.get("title") or ""
                 family = fit_score.classify_role(title)
-                if family == "medical_coding":
+                if family == "medical_coding" or id(row) in clinical_duties:
                     return True
                 return bool(preferred and preferred.search(title) and _supported_match(row))
             if row.get("duty_match"):
