@@ -72,6 +72,14 @@ MNC_SECTORS: Tuple[str, ...] = (
 MNC_ENGINES: Tuple[str, ...] = (
     "career_pages", "enterprise", "workday", "orc", "uber", "aggregator")
 
+
+def board_slug(row: Dict[str, Any]) -> str:
+    """Resolve direct ATS boards without changing the user's company filter key."""
+    if row.get("engine") == "career_pages" and row.get("tenant"):
+        return row["tenant"]
+    return row["slug"]
+
+
 MNC_CATALOG: List[Dict[str, Any]] = [
     # ── big_tech ─────────────────────────────────────────────────────────
     {"display_name": "Amazon", "slug": "amazon", "sector": "big_tech",

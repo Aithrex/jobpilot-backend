@@ -288,9 +288,9 @@ class Builder:
         except Exception as exc:
             print(f"  ! career catalog unavailable: {exc}", file=sys.stderr)
         try:
-            from services.mnc_catalog import MNC_CATALOG
+            from services.mnc_catalog import MNC_CATALOG, board_slug
             for r in MNC_CATALOG:
-                loaded.append((r["display_name"], r.get("ats") or "", r.get("slug") or "",
+                loaded.append((r["display_name"], r.get("ats") or "", board_slug(r),
                                r.get("sector") or "", "mnc_catalog"))
         except Exception:
             pass

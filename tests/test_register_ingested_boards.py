@@ -25,6 +25,22 @@ rib = importlib.import_module("scripts.register_ingested_boards")
 from services import career_source_service as css   # noqa: E402
 
 
+def test_mnc_catalog_uses_verified_board_in_registry_and_coverage(monkeypatch):
+    from scripts import backfill_employer_registry as registry, tech_employer_coverage as coverage
+    from services import career_pages_catalog, mnc_catalog, workday_tenant_catalog
+
+    row, = [r for r in mnc_catalog.MNC_CATALOG if r["slug"] == "sap"]
+    monkeypatch.setattr(mnc_catalog, "MNC_CATALOG", [row])
+    monkeypatch.setattr(career_pages_catalog, "CAREER_PAGES_CATALOG", [])
+    monkeypatch.setattr(workday_tenant_catalog, "WORKDAY_TENANT_CATALOG", [])
+    assert rib.curated_rows() == {("smartrecruiters", "sapitbusinesssysteme"): "SAP"}
+    assert coverage.load_catalog_members()["sap"]["tenant"] == "SAPITBusinessSysteme"
+    builder = registry.Builder()
+    builder.from_catalogs()
+    refs, = builder.refs.values()
+    assert refs["tenant"] == {"smartrecruiters:SAPITBusinessSysteme"}
+
+
 class TestVendorKey:
     def test_the_posting_and_registry_spellings_agree(self):
         """`oracle-orc` on a posting, `oracle_orc` in the registry. Comparing

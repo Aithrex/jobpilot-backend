@@ -651,7 +651,8 @@ def _load_career_members() -> List[Dict[str, Any]]:
         if source_of_vendor(ats) != SOURCE_CAREER:
             continue
         if engine == "career_pages":
-            board = row.get("tenant") or row["slug"]
+            from services.mnc_catalog import board_slug
+            board = board_slug(row)
             slug = _slug(board)
             seen.setdefault(f"{ats}-{slug}", {
                 "member_key": f"{ats}-{slug}",
