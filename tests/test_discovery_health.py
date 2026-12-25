@@ -48,6 +48,17 @@ def test_reach_tracks_openings_and_missing_evidence():
     assert health.reach([dict(row, days_ago=None, first_seen_days_ago=1)], [], [])["undated"] == 1
 
 
+def test_catalog_review_matches_normalized_tenant_without_rewriting_the_source(monkeypatch):
+    from services import career_pages_catalog, discovery_health as health
+    board = {"ats": "smartrecruiters", "slug": "MixedCase"}
+    monkeypatch.setattr(career_pages_catalog, "CAREER_PAGES_CATALOG", [board])
+    result = []
+    monkeypatch.setattr(health, "check_sources", lambda db, now, boards: result.extend(boards) or {})
+    health.review_catalog(mongomock.MongoClient().db, datetime.now(UTC))
+    assert set(result) == {("smartrecruiters", "mixedcase")}
+    assert board["slug"] == "MixedCase"
+
+
 def test_source_review_distinguishes_unknown_stale_failing_and_empty():
     from services import discovery_health as health
 

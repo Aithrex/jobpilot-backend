@@ -62,6 +62,28 @@ def test_a_different_occupation_does_not_match_the_electrical_discipline(title):
     assert "electrical" not in f.legacy_specialties([title])
 
 
+def test_instrumentation_abbreviation_is_not_a_level_marker():
+    from services import inventory_feed
+
+    assert f.title_level("Mid-Level I&C Engineer") == "mid"
+    assert f.title_level("CSU I&C Engineer") is None
+    assert f.title_level("I&C Engineer I") == "entry"
+    assert f.title_level("I & C Engineer II") == "mid"
+    stale = {"title_raw": "Mid-Level I&C Engineer", "job_id": "example", "seniority": "entry",
+             "canonical_url": "https://example.test/application", "locations": [], "posted_at": datetime.now(UTC),
+             "requirements": {"job_level": "entry"}}
+    row = inventory_feed._row_from_posting(stale, tz_offset=0)
+    assert row["seniority"] == row["_requirements"]["job_level"] == "mid"
+    assert stale["requirements"]["job_level"] == "entry"
+
+
+@pytest.mark.parametrize("title", ["Coding Denials Auditor", "DRG Auditor",
+                                   "Clinical Documentation Quality & Education Specialist",
+                                   "Medical Coding Auditor"])
+def test_public_coding_occupations(title):
+    assert f.classify_role(title) == "medical_coding"
+
+
 def test_distribution_planning_requires_utility_duties_for_engineering_reclassification():
     title = "Distribution Planning Engineer (Entry, Staff, Senior, or Principal)"
     req = f.extract_requirements("Electric vehicle infrastructure and distributed energy resource interconnections.\n"

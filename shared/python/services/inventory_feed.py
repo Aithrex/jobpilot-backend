@@ -715,6 +715,16 @@ def _row_from_posting(doc: Dict[str, Any], *, tz_offset: int) -> Optional[Dict[s
         seniority = _requirements_level(doc.get("requirements"), doc.get("title_raw"),
                                         doc.get("employer_name")) or seniority
     requirements = doc.get("requirements") or None
+    if seniority == "entry" and not doc.get("level_evidence") and re.search(
+            r"\bi\s*&\s*c\b", doc.get("title_raw") or "", re.I):
+        from services import fit_score
+        # Correct a legacy entry marker only if a separate title grade
+        # contradicts it. Preserve independent body and provider evidence.
+        stated = fit_score.title_level(doc["title_raw"])
+        if stated and stated != "entry":
+            seniority = stated
+            if requirements:
+                requirements = dict(requirements, job_level=stated)
     if seniority == "mid" and "mgr" in str(doc.get("title_raw") or "").lower() and not doc.get("level_evidence"):
         from services import fit_score
         seniority = fit_score.abbreviated_manager_level(doc.get("title_raw"), seniority)
@@ -996,7 +1006,7 @@ def _score_rows(rows: List[Dict[str, Any]], user_email: str,
         verdict = fit_score.score_one_best(
             matched or profiles, jd_text="", title=row.get("title") or "",
             location=row.get("location") or "",
-            job={"requirements": row.get("_requirements")},
+            job={"requirements": row.get("_requirements"), "_inventory": True},
         )
         if verdict is None:
             row["match_score"] = 0

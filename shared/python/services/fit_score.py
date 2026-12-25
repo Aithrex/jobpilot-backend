@@ -60,7 +60,7 @@ from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
 logger = logging.getLogger(__name__)
 
-FIT_SCORE_VERSION = "fit-v2.27"
+FIT_SCORE_VERSION = "fit-v2.28"
 
 # The cliff described below is REAL, and this is how 2.1 crosses it.
 #
@@ -141,7 +141,7 @@ _COMPATIBLE_REQUIREMENT_VERSIONS: frozenset = frozenset(
     {"fit-v2.0", "fit-v2.1", "fit-v2.2", "fit-v2.3", "fit-v2.4", "fit-v2.5", "fit-v2.6",
      "fit-v2.7", "fit-v2.8", "fit-v2.9", "fit-v2.10", "fit-v2.11", "fit-v2.12", "fit-v2.13", "fit-v2.14",
      "fit-v2.15", "fit-v2.16", "fit-v2.17", "fit-v2.18", "fit-v2.19", "fit-v2.20", "fit-v2.21",
-     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", FIT_SCORE_VERSION})
+     "fit-v2.22", "fit-v2.23", "fit-v2.24", "fit-v2.25", "fit-v2.26", "fit-v2.27", FIT_SCORE_VERSION})
 
 # Component maxima. The sum is exactly 100; `test_fit_score_v2` asserts it.
 COMPONENT_MAX: Dict[str, int] = {
@@ -1042,6 +1042,7 @@ ROLE_FAMILIES: Dict[str, List[str]] = {
         "professional fee coder", "facility coder", "hcc coder", "hcc coding",
         "risk adjustment coder", "risk adjustment coding", "risk adjustment analyst",
         "coding auditor", "coding specialist", "coding compliance auditor",
+        "coding denials auditor", "drg auditor", "clinical documentation quality & education specialist",
         "coding quality auditor", "coding data quality auditor", "coding quality analyst",
         "drg validator", "drg reviewer", "drg validation", "drg coding",
         "clinical documentation integrity", "clinical documentation improvement",
@@ -2048,6 +2049,10 @@ def title_level(title: Any) -> Optional[str]:
     # consulting experience)" read `senior` off the bare 3 (live, 2026-10-02).
     # `level_from_signals` still reads those years - as years.
     t = _YEARS_IN_TITLE.sub(" ", t)
+    # I&C is instrumentation and controls. Preserve any separate grade
+    # after the occupation, e.g. "I&C Engineer II".
+    if "&" in t:
+        t = re.sub(r"\bi\s*&\s*c\b", "instrumentation and controls", t)
     if "mgr" in t:
         t = re.sub(r"\bmgr\b\.?", "manager", t)
     # Demotions and promotions that the ordered scan below would get wrong.
@@ -3468,6 +3473,19 @@ def _resume_taxonomy(titles: Sequence[Any], skills: Sequence[Any],
                 "non_tech_domain": None, "classification_confidence": 0.0}
 
 
+@lru_cache(maxsize=12288)
+def _inventory_occupation(title, skills, specialty):
+    """Only the occupation fields of a public, bodyless inventory posting.
+
+    These are the inputs classify uses for the occupation. Years, seniority,
+    profile evidence, eligibility and the final score are never cached here.
+    """
+    from services import tech_taxonomy as tx
+    got = tx.classify(title, skills=skills, requirements={"engineering_specialty": specialty},
+                      _occupation_only=True)
+    return tuple(got.role_families), tuple(got.role_specialties), got.tech_scope, got.taxonomy_version
+
+
 def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
                  job_title: str = "") -> Dict[str, Any]:
     """The job's families/specialties, preferring the value stored at ingest.
@@ -3487,12 +3505,18 @@ def job_taxonomy(job: Optional[Dict[str, Any]], reqs: Dict[str, Any],
                 "source": "stored"}
     try:
         from services import tech_taxonomy as tx
-        got = tx.classify(
-            job_title or (job or {}).get("title") or "",
-            description=str((job or {}).get("description")
-                            or (job or {}).get("jd_text") or "")[:8000],
-            skills=(reqs.get("required_skills") or []) + (reqs.get("preferred_skills") or []),
-            requirements=reqs)
+        posting = job or {}
+        title = job_title or posting.get("title") or ""
+        description = str(posting.get("description") or posting.get("jd_text") or "")[:8000]
+        skills = (reqs.get("required_skills") or []) + (reqs.get("preferred_skills") or [])
+        specialty = reqs.get("engineering_specialty") or ""
+        if (posting.get("_inventory") and not description and isinstance(title, str)
+                and len(title) <= 240 and isinstance(specialty, str) and len(specialty) <= 60
+                and len(skills) <= 48 and all(isinstance(s, str) and len(s) <= 80 for s in skills)):
+            families, specialties, scope, version = _inventory_occupation(title, tuple(skills), specialty)
+            return {"role_families": list(families), "role_specialties": list(specialties),
+                    "tech_scope": scope, "taxonomy_version": version, "source": "derived"}
+        got = tx.classify(title, description=description, skills=skills, requirements=reqs)
         return {"role_families": list(got.role_families),
                 "role_specialties": list(got.role_specialties),
                 "tech_scope": got.tech_scope,

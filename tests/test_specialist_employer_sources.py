@@ -22,8 +22,12 @@ def test_specialist_workday_boards_keep_official_site_case(tenant, pod, site):
     ("greenhouse", "hanwhaenergyusa"),
     ("smartrecruiters", "coffmanengineersinc"),
     ("smartrecruiters", "keenfinity"),
+    ("smartrecruiters", "valleymedicalcenterclinics"),
+    ("greenhouse", "altevarcm"),
+    ("lever", "enablecomp"),
+    ("ashby", "alivia-analytics"),
 ])
-def test_electrical_boards_resolve_to_verified_public_routes(ats, tenant):
+def test_specialist_boards_resolve_to_verified_public_routes(ats, tenant):
     rows = worker._load_career_members()
     boards = [m for m in rows if worker._identity_of(m) == (ats, tenant, "")]
     assert [worker._endpoint_from_member(m).tenant for m in boards] == [tenant]

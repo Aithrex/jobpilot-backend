@@ -108,7 +108,9 @@ def check_sources(db, now, boards):
 def review_catalog(db, now):
     """Rotate through all catalog industries even when no user opens a board."""
     from services.career_pages_catalog import CAREER_PAGES_CATALOG
-    boards = sorted({(m["ats"], m["slug"]) for m in CAREER_PAGES_CATALOG
+    # Compare the normalized identity used by the registry. The catalog
+    # still keeps the employer's original casing for outbound requests.
+    boards = sorted({(m["ats"].strip().lower(), m["slug"].strip().lower()) for m in CAREER_PAGES_CATALOG
                      if m.get("ats") and m.get("slug")})
     if not boards:
         return

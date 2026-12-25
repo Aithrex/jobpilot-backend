@@ -2431,6 +2431,7 @@ def classify(
     skills: Optional[Sequence[Any]] = None,
     requirements: Optional[Dict[str, Any]] = None,
     _variant: bool = False,
+    _occupation_only: bool = False,
 ) -> TechClassification:
     """Classify one posting's OCCUPATION. Employer identity is not an input.
 
@@ -2471,25 +2472,28 @@ def classify(
     # 2026-10-02 they disagreed about 29,852 "entry" postings. Imported here,
     # not at module level: fit_score imports this module.
     from services import fit_score as _fs
-    _lo, years_max = _years_of(body_blob)
-    years_min = _fs._required_years(body_blob) if body_blob else None
-    if years_min is None:
-        rq = req.get("required_years")
-        if isinstance(rq, (int, float)) and 0 <= rq <= 40:
-            years_min = int(rq)
-    if years_max is not None and years_min is not None and years_max < years_min:
-        years_max = None
-    result.required_years_min = years_min
-    result.required_years_max = years_max
-    result.seniority = _fs.level_from_signals(
-        raw_title, description=desc_text, required_years=years_min) or "unknown"
+    # Stripped readings inherit these fields from the original below.
+    # The board's occupation lookup only consumes the role and scope.
+    if not (_variant or _occupation_only):
+        _lo, years_max = _years_of(body_blob)
+        years_min = _fs._required_years(body_blob) if body_blob else None
+        if years_min is None:
+            rq = req.get("required_years")
+            if isinstance(rq, (int, float)) and 0 <= rq <= 40:
+                years_min = int(rq)
+        if years_max is not None and years_min is not None and years_max < years_min:
+            years_max = None
+        result.required_years_min = years_min
+        result.required_years_max = years_max
+        result.seniority = _fs.level_from_signals(
+            raw_title, description=desc_text, required_years=years_min) or "unknown"
 
-    req_text, pref_text = _split_requirement_sections(desc_text)
-    required_skills = _skills_in(_norm(req_text) + " " + skills_blob)
-    preferred_skills = [s for s in _skills_in(_norm(pref_text))
-                        if s not in set(required_skills)]
-    result.skills_required = required_skills[:30]
-    result.skills_preferred = preferred_skills[:20]
+        req_text, pref_text = _split_requirement_sections(desc_text)
+        required_skills = _skills_in(_norm(req_text) + " " + skills_blob)
+        preferred_skills = [s for s in _skills_in(_norm(pref_text))
+                            if s not in set(required_skills)]
+        result.skills_required = required_skills[:30]
+        result.skills_preferred = preferred_skills[:20]
 
     specialty = req.get("engineering_specialty") or _fs.engineering_specialty(
         _fs._norm(raw_title), desc_text.lower())

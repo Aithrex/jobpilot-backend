@@ -189,6 +189,12 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Critical Facility Group", "ats": "greenhouse", "slug": "criticalfacilitygroup", "industry": "energy"},
     # https://www.hanwhaenergyusa.com/careers/ also links another division.
     {"display_name": "Hanwha Energy USA", "ats": "greenhouse", "slug": "hanwhaenergyusa", "industry": "energy"},
+    # https://job-boards.greenhouse.io/altevarcm/jobs/4546495009 links to the employer.
+    {"display_name": "Alteva RCM", "ats": "greenhouse", "slug": "altevarcm", "industry": "healthtech"},
+    # https://enablecomp.com/careers/ links directly to jobs.lever.co/enablecomp.
+    {"display_name": "EnableComp", "ats": "lever", "slug": "enablecomp", "industry": "healthtech"},
+    # https://www.aliviaanalytics.com/about/culture-careers/ links this Ashby board.
+    {"display_name": "Alivia Analytics", "ats": "ashby", "slug": "alivia-analytics", "industry": "healthtech"},
     {"display_name": "Clover Health", "ats": "greenhouse", "slug": "cloverhealth", "industry": "healthtech"},
     {"display_name": "Coalition", "ats": "greenhouse", "slug": "coalition", "industry": "insurance"},
     {"display_name": "Cockroach Labs", "ats": "greenhouse", "slug": "cockroachlabs", "industry": "tech"},
@@ -520,6 +526,8 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Coffman Engineers", "ats": "smartrecruiters", "slug": "CoffmanEngineersInc", "industry": "consulting"},
     # https://www.keenfinity-group.com/xc/en/careers/ embeds this company_code.
     {"display_name": "Keenfinity", "ats": "smartrecruiters", "slug": "Keenfinity", "industry": "manufacturing_automotive"},
+    # https://www.valleymed.org/careers/job-openings embeds this company code.
+    {"display_name": "Valley Medical Center", "ats": "smartrecruiters", "slug": "ValleyMedicalCenterClinics", "industry": "healthtech"},
     {"display_name": "City and County of San Francisco", "ats": "smartrecruiters", "slug": "CityAndCountyOfSanFrancisco1", "industry": "other"},
     {"display_name": "City of New York", "ats": "smartrecruiters", "slug": "CityOfNewYork", "industry": "other"},
     {"display_name": "City of Philadelphia", "ats": "smartrecruiters", "slug": "CityOfPhiladelphia", "industry": "other"},
