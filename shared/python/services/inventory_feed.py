@@ -1030,10 +1030,12 @@ def _score_rows(rows: List[Dict[str, Any]], user_email: str,
         return
 
     profiles = profile.get("_profiles") or []
+    namespace = fit_score.board_score_namespace(user_email, profiles)
     for row in rows:
         matched = row.pop("_duty_profiles", None)
         verdict = fit_score.score_one_best(
             matched or profiles, jd_text="", title=row.get("title") or "",
+            _board_namespace=None if matched else namespace,
             location=row.get("location") or "",
             job={"requirements": row.get("_requirements"), "_inventory": True},
         )

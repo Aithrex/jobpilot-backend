@@ -86,3 +86,76 @@ def test_role_evidence_matches_unindexed_reader(monkeypatch):
     fs._inventory_occupation.cache_clear()
     assert all(actual)
     assert actual == expected
+
+
+def test_board_reuse_requires_all_inputs_and_isolates_copies(monkeypatch):
+    from services import inventory_feed as feed
+    original = fs._score_prepared
+    calls = []
+
+    def tracked(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fs, "_score_prepared", tracked)
+    prof = fs.build_resume_profile({"experience": [{"title": "Data Engineer"}]})
+    entries = [{"resume_id": name, "profile": prof} for name in ("first", "second")]
+    req = fs.extract_requirements("SQL and Python required.", "Data Engineer")
+
+    def run(account="reuse@example.com", **changes):
+        row = dict(title="Data Engineer", location="US", _requirements=req)
+        row.update(changes)
+        feed._score_rows([row], account, [], None, {"_profiles": entries})
+        return row
+
+    first = run()
+    assert run() == first
+    first["fit"]["components"].clear()
+    assert run()["fit"]["components"]
+    assert len(calls) == 2
+    assert run("other@example.com")["matched_resume"]["resume_id"] == "first"
+    run(location="CA")
+    run(title="Data Scientist")
+    run(_requirements=dict(req, required_years=12))
+    entries.reverse()
+    assert run()["matched_resume"]["resume_id"] == "second"
+    entries[0]["filename"] = "changed.pdf"
+    assert run()["matched_resume"]["filename"] == "changed.pdf"
+    prof["years"] = 21
+    run()
+    monkeypatch.setattr(fs, "FIT_SCORE_VERSION", "changed")
+    run()
+    assert len(calls) == 18
+
+
+def test_board_retries_after_a_partial_resume_score(monkeypatch):
+    from services import inventory_feed as feed
+    original = fs._score_prepared
+    calls = []
+
+    def intermittent(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("temporary failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fs, "_score_prepared", intermittent)
+    prof = fs.build_resume_profile({"experience": [{"title": "Data Engineer"}]})
+    entries = [{"resume_id": name, "profile": prof} for name in ("a", "b")]
+    for expected in ("b", "a", "a"):
+        row = {"title": "Data Engineer"}
+        feed._score_rows([row], "partial@example.com", [], None, {"_profiles": entries})
+        assert row["matched_resume"]["resume_id"] == expected
+    assert len(calls) == 4
+
+
+def test_board_reuse_has_a_memory_limit_and_explicit_invalidation(monkeypatch):
+    fs.reset_profiles_cache()
+    monkeypatch.setattr(fs, "_BOARD_SCORE_LIMIT", 1)
+    fs._board_score_write(b"key", {"score": 10})
+    assert not fs._BOARD_SCORES and fs._BOARD_SCORE_BYTES == 0
+    monkeypatch.setattr(fs, "_BOARD_SCORE_LIMIT", 1024)
+    fs._board_score_write(b"key", {"score": 10})
+    assert fs._BOARD_SCORE_BYTES > 0
+    fs.reset_profiles_cache()
+    assert not fs._BOARD_SCORES and fs._BOARD_SCORE_BYTES == 0
