@@ -28,7 +28,8 @@ x-api: &api
   <<: *app
   command: ["gunicorn", "-c", "infra/compose/gunicorn.conf.py", "services.gateway.wsgi:app"]
   mem_limit: 2g
-  cpu_shares: 2048
+  # Favor interactive work when scheduled scans and ingestion overlap.
+  cpu_shares: 4096
   depends_on: {s3: {condition: service_started}}
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
@@ -41,12 +42,12 @@ services:
   api_blue:
     <<: *api
     image: jobpilot-app:${BLUE_TAG:-none}
-    environment: {APP_REVISION: "${BLUE_TAG:-none}"}
+    environment: {APP_REVISION: "${BLUE_TAG:-none}", ISOLATE_INVENTORY_SCANS: "1", FEED_BUILD_SLOTS: "1"}
 
   api_green:
     <<: *api
     image: jobpilot-app:${GREEN_TAG:-none}
-    environment: {APP_REVISION: "${GREEN_TAG:-none}"}
+    environment: {APP_REVISION: "${GREEN_TAG:-none}", ISOLATE_INVENTORY_SCANS: "1", FEED_BUILD_SLOTS: "1"}
 
   worker:
     <<: *app

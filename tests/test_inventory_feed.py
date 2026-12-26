@@ -193,6 +193,65 @@ def test_preview_respects_filters_and_excludes_unreachable_openings(db, preview_
     assert not board_preview.build(dict(payload, min_salary=160000, include_unknown_salary=False))
 
 
+def test_preview_reuses_personal_inputs_only_within_one_request(db, preview_user, monkeypatch):
+    from unittest.mock import Mock
+    from services import board_preview, company_type, employer_business_model, employer_policy
+    from services import experience_view, workday_jobs_service
+
+    _seed(4, description=FULL_JD)
+    _seed(4, description=FULL_JD, source="workday", tenant="acmewd")
+    monkeypatch.setattr(employer_business_model, "_now", lambda: NOW)
+    monkeypatch.setattr(employer_policy, "_now", lambda: NOW)
+    # Independently read each source as a reference for rankings and evidence.
+    expected = {
+        key: feed.build_feed(source, preview_user, preview_until=float("inf"))["jobs"]
+        for key, source in (("careers", feed.SOURCE_CAREER), ("workday", feed.SOURCE_WORKDAY))
+    }
+    reads = {}
+    for module, name in ((workday_jobs_service, "_load_resume_profile"),
+                         (fit_score, "load_profiles_for_user"),
+                         (experience_view, "for_user"),
+                         (employer_policy, "get_prefs"),
+                         (company_type, "_open_roles"),
+                         (feed, "requires_sponsorship")):
+        reads[name] = Mock(wraps=getattr(module, name))
+        monkeypatch.setattr(module, name, reads[name])
+
+    tabs = board_preview.build(preview_user)
+    assert {key: tab["jobs"] for key, tab in tabs.items()} == expected
+    assert {name: fn.call_count for name, fn in reads.items()} == dict.fromkeys(reads, 1)
+
+    # A change between requests must be effective immediately, even on a reload.
+    reads["for_user"].return_value = {"levels": ["intern"], "years": 0}
+    assert not board_preview.build(preview_user)
+    assert reads["for_user"].call_count == 2
+
+
+def test_preview_isolates_classifier_failure_and_owner(db, preview_user, monkeypatch):
+    from services import board_preview, company_type
+    _seed(1, description=FULL_JD)
+    _seed(1, description=FULL_JD, source="workday", tenant="acmewd")
+    classifier = company_type.Classifier
+    attempts = []
+
+    def transient_failure():
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise TimeoutError()
+        return classifier()
+
+    monkeypatch.setattr(company_type, "Classifier", transient_failure)
+    tabs = board_preview.build(preview_user)
+    assert "company_type" not in tabs["careers"]["jobs"][0]
+    assert tabs["workday"]["jobs"][0]["company_type"]["type"]
+    inputs = feed.PreviewInputs(preview_user["user_email"])
+    with pytest.raises(ValueError):
+        feed.build_feed(feed.SOURCE_CAREER, dict(preview_user, user_email="other@example.test"),
+                        preview_until=float("inf"), preview_inputs=inputs)
+    with pytest.raises(ValueError):
+        feed.build_feed(feed.SOURCE_CAREER, preview_user, preview_inputs=inputs)
+
+
 def test_preview_never_uses_request_flag_on_regular_search(db, preview_user):
     _seed(1)
     assert feed.build_feed(feed.SOURCE_CAREER, dict(preview_user, preview=True)) is None
@@ -213,8 +272,9 @@ def test_preview_preserves_the_successful_source_and_shares_one_deadline(monkeyp
     payload = _payload(board="for_you", user_email="reader@example.test")
     attempted = []
 
-    def one_failed(source, payload, *, preview_until):
+    def one_failed(source, payload, *, preview_until, preview_inputs):
         assert preview_until > 0
+        assert preview_inputs.email == payload["user_email"]
         attempted.append(source)
         if source == feed.SOURCE_CAREER:
             raise TimeoutError()
