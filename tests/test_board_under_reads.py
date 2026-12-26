@@ -480,3 +480,23 @@ def test_workable_mixed_countries_preserve_each_location(monkeypatch):
               "member_key": "workable-acme", "display_name": "Acme"}
     row = worker._raw_job_to_listing(member, job, cutoff=datetime(2026, 11, 1, tzinfo=timezone.utc))
     assert {p["country_code"] for p in inventory.normalize_locations(row["locations"])} == {"US", "GB"}
+
+
+@pytest.mark.parametrize("vendor,site", [("greenhouse", ""), ("greenhouse", "eu"),
+                                          ("lever", ""), ("lever", "eu"), ("ashby", "")])
+@pytest.mark.parametrize("case", ["unavailable", "schema", "bad_row", "empty"])
+def test_census_requires_a_readable_board(vendor, site, case, monkeypatch):
+    from services.ats_providers import registry
+    provider = registry.get(vendor)
+    endpoint = Endpoint(vendor=vendor, tenant="example", site=site)
+    rows = [{}] if case == "bad_row" else []
+    status = 404 if case == "unavailable" else 200
+    payload = rows if vendor == "lever" else {"jobs": rows}
+    if case in ("unavailable", "schema"):
+        payload = None
+    ctx = FetchContext(get_json=lambda *a, **kw: (status, payload), get_text=lambda *a, **kw: (status, ""))
+    if vendor == "greenhouse" and site == "eu":
+        route = {"jobPosts": {"data": rows, "total_pages": 1}} if payload is not None else {}
+        monkeypatch.setattr(provider, "_eu_board_page", lambda *a: (status, route))
+    assert list(provider.list_jobs(endpoint, ctx)) == []
+    assert ctx.listing_truncated is (case != "empty")

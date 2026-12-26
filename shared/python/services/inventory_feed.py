@@ -1602,6 +1602,10 @@ def build_feed(source: str, payload: Dict[str, Any], *,
 
     try:
         if personalized and not preview:
+            from services import incremental_inventory
+            view = incremental_inventory.begin(inv._postings())
+            if view is not None:
+                retrieval["inventory_view"] = view
             window = []
             own, targets = _personal_candidates(
                 titles, families, user_email, window=window, load_window=load_window,

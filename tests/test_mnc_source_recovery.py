@@ -1,5 +1,6 @@
 """Provider-wide failures must not fan out into paid retries."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -110,3 +111,94 @@ def test_sap_company_filter_keeps_slug_and_fetches_real_tenant_without_paid_api(
     monkeypatch.setattr(mnc, "inventory_groups", lambda now: [
         {"_id": {"s": "career-pages", "t": job["tenant"]}, "c": mnc.INVENTORY_HELD_MIN}])
     assert "sap" in mnc.inventory_held_slugs()
+
+
+def test_walmart_direct_site_reaches_both_crawlers(monkeypatch):
+    from services import employer_identity
+    from services import job_ingest_worker as worker
+    from services import workday_cxs_fetcher as cxs
+
+    row, = [r for r in mnc.MNC_CATALOG if r["slug"] == "walmart"]
+    assert not mnc.is_paid_source(row)
+    member, = [r for r in worker._load_workday_members() if r["tenant"] == "walmart"]
+    assert worker._identity_of(member) == ("workday", "walmart", "walmartexternal")
+    assert worker._endpoint_from_member(member).extra["wd_host"] == "wd504"
+    assert employer_identity._catalog_names()[("workday", "walmart")] == "Walmart"
+    calls = []
+
+    def post(url, json, **kwargs):
+        calls.append((url, json["searchText"]))
+        return SimpleNamespace(ok=True, json=lambda: {"jobPostings": [{
+            "title": "Software Engineer", "locationsText": "Bentonville, AR",
+            "externalPath": "/job/Bentonville-AR/Software-Engineer_R-123",
+            "postedOn": "Posted Yesterday", "bulletFields": ["R-123"]}]})
+
+    monkeypatch.setattr(cxs.requests, "post", post)
+    job, = mnc._fetch_workday(row, ["Software Engineer"])
+    origin = "https://walmart.wd504.myworkdayjobs.com"
+    assert calls == [(origin + "/wday/cxs/walmart/WalmartExternal/jobs", "Software Engineer")]
+    assert job["company"] == "Walmart" and job["tenant"] == "walmart"
+    assert job["apply_link"] == origin + "/en-US/WalmartExternal/job/Bentonville-AR/Software-Engineer_R-123"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "html", "http", "unexpected", "malformed"])
+def test_walmart_term_failure_keeps_successes_and_reports_partial(monkeypatch, mock_db, failure):
+    from services import workday_cxs_fetcher as cxs
+
+    def post(url, json, **kwargs):
+        if json["searchText"] == "Engineer":
+            return SimpleNamespace(ok=True, json=lambda: {"jobPostings": [{
+                "title": "Software Engineer", "locationsText": "Bentonville, AR",
+                "externalPath": "/job/Bentonville-AR/Software-Engineer_R-123",
+                "postedOn": "Posted Yesterday", "bulletFields": ["R-123"]}]})
+        if failure == "timeout":
+            raise cxs.requests.Timeout("sensitive")
+        if failure == "http":
+            return SimpleNamespace(ok=False, status_code=503, reason="unavailable")
+        if failure == "html":
+            def bad_json():
+                raise ValueError("expected JSON")
+            return SimpleNamespace(ok=True, json=bad_json)
+        if failure == "malformed":
+            return SimpleNamespace(ok=True, json=lambda: {"jobPostings": [{}]})
+        return SimpleNamespace(ok=True, json=lambda: {"unexpected": True})
+
+    monkeypatch.setattr(cxs.requests, "post", post)
+    monkeypatch.setattr(mnc, "_derive_query_terms", lambda *a, **kw: ["Engineer", "Consultant"])
+    monkeypatch.setattr(mnc, "_jsearch_configured", lambda: False)
+    monkeypatch.setattr(mnc, "_load_resume_profile", lambda _: ([], 0))
+    monkeypatch.setattr(mnc, "_enrich_details", lambda _: 0)
+    result = mnc.run_mnc_search({"companies": ["walmart"], "titles": ["Software Engineer"]})
+    assert result["diagnostics"]["failed_sources"] == {"walmart": "WorkdayUnavailable"}
+    assert [j["title"] for j in result["jobs"]] == ["Software Engineer"]
+
+
+@pytest.mark.parametrize("guest", [False, True])
+def test_verified_outage_keeps_prior_authorized_fallback_only(monkeypatch, mock_db, guest):
+    from services import workday_cxs_fetcher as cxs
+    direct, paid = [], []
+
+    def post(*a, **kw):
+        direct.append(kw["json"]["searchText"])
+        return SimpleNamespace(ok=False, status_code=429)
+
+    def fallback(row, terms):
+        paid.append(row["slug"])
+        return [{"job_id": "saved", "title": "Software Engineer",
+                 "company": "Walmart", "tenant": "walmart", "location": "Bentonville, AR",
+                 "apply_link": "https://careers.walmart.com/jobs/123", "days_ago": 1,
+                 "date_posted": datetime.now(timezone.utc).isoformat()}]
+
+    monkeypatch.setattr(cxs.requests, "post", post)
+    monkeypatch.setattr(mnc, "_derive_query_terms", lambda *a, **kw: ["Engineer", "Consultant"])
+    monkeypatch.setattr(mnc, "_fetch_aggregator", fallback)
+    monkeypatch.setattr(mnc, "_jsearch_configured", lambda: True)
+    monkeypatch.setattr(mnc, "_load_resume_profile", lambda _: ([], 0))
+    monkeypatch.setattr(mnc, "_enrich_details", lambda _: 0)
+    result = mnc.run_mnc_search({"companies": ["walmart"], "titles": ["Software Engineer"],
+                                 "force_refresh": True, "user_email": "user@example.test",
+                                 "guest_safe": guest})
+    assert direct == ["Engineer"]
+    assert paid == ([] if guest else ["walmart"])
+    assert [j["job_id"] for j in result["jobs"]] == ([] if guest else ["saved"])
+    assert result["diagnostics"]["task_errors"] == (1 if guest else 0)

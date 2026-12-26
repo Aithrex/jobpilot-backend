@@ -2726,8 +2726,21 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
     from services.ats_providers.util import greenhouse_text
 
     ats, slug = member["ats"], member["slug"]
-    member["_listing_truncated"] = False
+    member["_listing_truncated"] = True
     rows: List[Dict[str, Any]] = []
+
+    def board_rows(data, field=None):
+        # An unavailable response (including a refused request) is not an
+        # empty board. Only the vendor's explicit array can prove absence.
+        if field:
+            data = data.get(field) if isinstance(data, dict) else None
+        if not isinstance(data, list):
+            return []
+        keys = {"neogov": ("ID",), "workable": ("shortcode", "id")}.get(ats, ("id",))
+        valid = [item for item in data if isinstance(item, dict)
+                 and any(item.get(key) is not None and str(item[key]).strip() for key in keys)]
+        member["_listing_truncated"] = len(valid) != len(data)
+        return valid
 
     # A DEEP run (listing back past the 7-day window to find older early-career
     # roles) asks Greenhouse for the bodies too: still one request per board,
@@ -2737,7 +2750,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
         url = ("https://boards-api.greenhouse.io/v1/boards/"
                f"{slug}/jobs?content={'true' if deep else 'false'}")
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop)
-        for job in ((data or {}).get("jobs") or []) if isinstance(data, dict) else []:
+        for job in board_rows(data, "jobs"):
             # first_published ONLY. ADR-001 removed the updated_at fallback:
             # Greenhouse is 686 of 1309 companies, so re-dating an edited req as
             # "posted today" was the single largest source of fake freshness.
@@ -2755,7 +2768,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
     elif ats == "lever":
         url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop)
-        for job in data if isinstance(data, list) else []:
+        for job in board_rows(data):
             posted_at = _epoch_ms(job.get("createdAt"))
             if posted_at is None or posted_at < cutoff:
                 continue
@@ -2770,7 +2783,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
     elif ats == "ashby":
         url = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop)
-        for job in ((data or {}).get("jobs") or []) if isinstance(data, dict) else []:
+        for job in board_rows(data, "jobs"):
             if job.get("isListed") is False:
                 continue
             posted_at = _parse_iso(job.get("publishedAt") or job.get("publishedDate"))
@@ -2788,7 +2801,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
         url = (f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
                f"?limit=100&offset=0")
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop)
-        for job in ((data or {}).get("content") or []) if isinstance(data, dict) else []:
+        for job in board_rows(data, "content"):
             posted_at = _parse_iso(job.get("releasedDate") or job.get("createdOn"))
             if posted_at is None or posted_at < cutoff:
                 continue
@@ -2814,7 +2827,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop,
                              method="POST", json_body={},
                              extra_headers={"X-Requested-With": "XMLHttpRequest"})
-        for job in ((data or {}).get("jobList") or []) if isinstance(data, dict) else []:
+        for job in board_rows(data, "jobList"):
             posted_at = _neogov_date(job.get("PostingDate"))
             if posted_at is None or posted_at < cutoff:
                 continue
@@ -2836,7 +2849,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
         from services.ats_providers.boards import workable_widget_jobs
         url = f"https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true"
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop)
-        widget_rows = ((data or {}).get("jobs") or []) if isinstance(data, dict) else []
+        widget_rows = board_rows(data, "jobs")
         for job in workable_widget_jobs(widget_rows):
             posted_at = _parse_iso(job.get("published_on") or job.get("created_at"))
             if posted_at is None or posted_at < cutoff:
@@ -2855,7 +2868,7 @@ def _list_career(member: Dict[str, Any], *, cutoff: datetime, policy: HostPolicy
     elif ats == "recruitee":
         url = f"https://{slug}.recruitee.com/api/offers/"
         data = http_get_json(SOURCE_CAREER, url, policy, deadline=deadline, stop=stop)
-        for job in ((data or {}).get("offers") or []) if isinstance(data, dict) else []:
+        for job in board_rows(data, "offers"):
             posted_at = _parse_iso(job.get("published_at") or job.get("created_at"))
             if posted_at is None or posted_at < cutoff:
                 continue
@@ -3181,10 +3194,12 @@ def _list_via_provider(member: Dict[str, Any], *, cutoff: datetime,
         if isinstance(exc, ChallengeError):
             logger.warning("ingest: %s challenged on %s (%s)",
                            vendor, endpoint.member_key, exc)
-            return []
-        logger.warning("ingest: provider %s failed for %s (%s: %s)",
-                       vendor, endpoint.member_key, type(exc).__name__, exc)
-        return []
+        else:
+            logger.warning("ingest: provider %s failed for %s (%s: %s)",
+                           vendor, endpoint.member_key, type(exc).__name__, exc)
+        # Keep validated rows from pages that answered. A later page failure
+        # cannot prove the board was completely read.
+        member["_listing_truncated"] = True
     return rows
 
 
@@ -3986,7 +4001,8 @@ def _inside_listing_window(posted_at: Any, seniority: Any, fresh_cutoff: datetim
 def _close_stale_in_shard(source: str, censused_keys: set, *, cutoff_seen: datetime,
                           fresh_cutoff: datetime, run_id: str,
                           now: datetime, limit: int = 200,
-                          early_cutoff: Optional[datetime] = None) -> int:
+                          early_cutoff: Optional[datetime] = None,
+                          observed_ids: Optional[set] = None) -> int:
     """Close postings this shard is responsible for that the run did not re-see.
 
     Two guards make this safe under the early-stop rule:
@@ -4012,6 +4028,10 @@ def _close_stale_in_shard(source: str, censused_keys: set, *, cutoff_seen: datet
         source_job_id = str(candidate.get("source_job_id") or "")
         member_key = source_job_id.split(":", 1)[0]
         if member_key not in censused_keys:
+            continue
+        # Detail failure or a write deadline can leave last_verified_at old
+        # even though the listing itself confirmed this posting is still live.
+        if observed_ids and source_job_id in observed_ids:
             continue
         doc = inv.get_posting(source, source_job_id)
         if not doc:
@@ -4121,6 +4141,13 @@ def run_shard(
         # A deep run reads more pages; give it room so it still WRITES.
         deadline = started + max(1.0, budget * DEEP_BUDGET_MULTIPLIER)
     run_id = inv.start_run(src, shard_id, trace_id=owner, now=now)
+
+    def finish(status):
+        # The shard's fixed observation time is also its start time. Record
+        # elapsed time separately so a multi-minute crawl doesn't log as 0 ms.
+        elapsed = timedelta(seconds=max(0.0, time.monotonic() - started))
+        inv.finish_run(run_id, status=status, now=now + elapsed)
+
     members = _rotate_members(shard_members(src, shard_id), now=now)
     policy = HostPolicy()
     stop = threading.Event()
@@ -4153,6 +4180,13 @@ def run_shard(
             if error:
                 counts["errors"] += 1
                 inv.record_run_failure(run_id, error, item=member["member_key"])
+                continue
+            # iCIMS returns a truncated listing on DNS/transport failure,
+            # a challenge or unrecognized HTML. Only an explicit empty state
+            # is evidence of a successful empty scan. Back off a failed shard.
+            if src == SOURCE_ICIMS and not member_rows and member.get("_listing_truncated"):
+                counts["unavailable_members"] += 1
+                inv.record_run_failure(run_id, "iCIMS listing unavailable", item=member["member_key"])
                 continue
             listed_keys.add(member["member_key"])
             if not member.get("_listing_truncated", True):
@@ -4321,12 +4355,12 @@ def run_shard(
         details = list(details) + [
             (pair, str(pair[1].get("description") or ""), None) for pair in free_rows
         ]
-        if src == SOURCE_CAREER:
-            # A busy detail queue can consume the entire write budget before
-            # a board that supplied its own descriptions gets a single write.
-            details = list(_interleave_board_writes(details))
         details.extend((pair, str(pair[1].get("description") or ""), None)
                        for pair in deferred)
+        if src == SOURCE_CAREER:
+            # Include boards whose entire detail queue was deferred. A busy
+            # neighbor must not take every write before their first listing.
+            details = list(_interleave_board_writes(details))
         # What each row's body IS, so the next tick knows whether one is owed.
         attempted_ids = {id(pair[1]) for pair in detail_targets + backlog_targets}
         backlog_ids = {id(pair[1]) for pair in backlog_targets}
@@ -4481,14 +4515,15 @@ def run_shard(
                                               "rows": len(rows)}, now=now)
         closed = _close_stale_in_shard(src, censused_keys, cutoff_seen=now,
                                        fresh_cutoff=fresh_cutoff, run_id=run_id,
-                                       now=now, early_cutoff=list_cutoff)
+                                       now=now, early_cutoff=list_cutoff,
+                                       observed_ids={r["source_job_id"] for _, r in rows})
         counts["closed"] += closed
 
         if members and not listed_keys and not backlog_only and ingest_shutdown.requested():
             # Stopped before any board answered. Not the shard's fault, so no
             # failure and no backoff: it stays due and runs after the restart.
             inv.bump_run_counts(run_id, **{k: int(v) for k, v in counts.items()})
-            inv.finish_run(run_id, status="interrupted", now=now)
+            finish("interrupted")
             result.update({"counts": dict(counts), "skipped": "shutting_down",
                            "duration_ms": int((time.monotonic() - started) * 1000)})
             return result
@@ -4503,7 +4538,7 @@ def run_shard(
         if deep:
             counts["deep-listing"] = 1
         inv.bump_run_counts(run_id, **{k: int(v) for k, v in counts.items()})
-        inv.finish_run(run_id, status="succeeded", now=now)
+        finish("succeeded")
         inv.record_success(src, shard_id, owner=owner, now=now)
         if deep:
             inv.mark_deep_listed(src, shard_id, now=now)
@@ -4524,7 +4559,7 @@ def run_shard(
         logger.error("ingest %s/%s failed: %s", src, shard_id, exc, exc_info=True)
         inv.bump_run_counts(run_id, **{k: int(v) for k, v in counts.items()})
         inv.record_run_failure(run_id, str(exc), item=shard_id)
-        inv.finish_run(run_id, status="failed", now=now)
+        finish("failed")
         inv.record_failure(src, shard_id, str(exc), owner=owner, now=now)
         result.update({"counts": dict(counts), "error": str(exc)[:300],
                        "duration_ms": int((time.monotonic() - started) * 1000)})

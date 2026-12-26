@@ -316,6 +316,15 @@ def _resolve_site(
     return None
 
 
+class WorkdayUnavailable(RuntimeError):
+    """The verified CXS board could not fully answer this term."""
+
+    def __init__(self, partial=None, *, refused=False):
+        super().__init__("Incomplete Workday response")
+        self.partial = partial or []
+        self.refused = refused
+
+
 def _fetch_tenant(
     tenant: str,
     host: str,
@@ -326,17 +335,23 @@ def _fetch_tenant(
     limit: int = 20,
     timeout: int = 8,
     domain: str = WD_DOMAIN_JOBS,
+    *, verified_site: bool = False,
 ) -> List[Dict[str, Any]]:
     candidates = _candidates_for(site_spec)
     if not candidates:
         return []
-    # First confirm a working site path (uses limit=1 probe so it's cheap),
-    # then issue the real search against the resolved path.
-    resolved = _resolve_site(tenant, host, candidates, timeout=timeout,
-                             domain=domain)
-    if not resolved:
-        return []
-    site, _probe = resolved
+    if verified_site:
+        # A catalog verified against this exact site needs no termless
+        # probe. The caller tracks partial results, so propagate outages.
+        if len(candidates) != 1:
+            raise ValueError("Expected one verified Workday site")
+        site = candidates[0]
+    else:
+        resolved = _resolve_site(tenant, host, candidates, timeout=timeout,
+                                 domain=domain)
+        if not resolved:
+            return []
+        site, _probe = resolved
 
     base = cxs_base(tenant, host, domain)
     url = f"{base}/wday/cxs/{tenant}/{site}/jobs"
@@ -351,19 +366,34 @@ def _fetch_tenant(
         resp = requests.post(url, json=body, headers=web_bot_auth.bot_headers(url, _HEADERS),
                                  timeout=timeout)
     except requests.RequestException as e:
+        if verified_site:
+            raise WorkdayUnavailable() from e
         logger.debug("Workday CXS %s: network error %s", tenant, e)
         return []
     if not resp.ok:
+        if verified_site:
+            raise WorkdayUnavailable(refused=resp.status_code in (401, 403, 429))
         logger.debug("Workday CXS %s: %s %s", tenant, resp.status_code, resp.reason)
         return []
     try:
         data = resp.json()
-    except ValueError:
+    except ValueError as exc:
+        if verified_site:
+            raise WorkdayUnavailable() from exc
         return []
+    if verified_site and (not isinstance(data, dict) or not isinstance(data.get("jobPostings"), list)):
+        raise WorkdayUnavailable()
     postings = data.get("jobPostings") or []
     location_lc = (location or "").strip().lower()
     out: List[Dict[str, Any]] = []
+    malformed = False
     for jp in postings:
+        if verified_site and (not isinstance(jp, dict)
+                              or not isinstance(jp.get("title"), str) or not jp["title"].strip()
+                              or not isinstance(jp.get("externalPath"), str)
+                              or not jp["externalPath"].startswith("/job/")):
+            malformed = True
+            continue
         if not isinstance(jp, dict):
             continue
         title = (jp.get("title") or "").strip()
@@ -382,7 +412,7 @@ def _fetch_tenant(
         )
         posted_on = jp.get("postedOn") or ""
         posted_iso = _approx_iso_from_relative(posted_on)
-        req_id = jp.get("bulletFields", [None])[0] or jp.get("workdayJobId") or path
+        req_id = (jp.get("bulletFields") or [None])[0] or jp.get("workdayJobId") or path
         job_id_seed = f"workday_direct|{tenant}|{req_id}|{title}".lower()
         job_id = "workday_direct:" + hashlib.md5(job_id_seed.encode()).hexdigest()[:24]
         out.append({
@@ -402,6 +432,8 @@ def _fetch_tenant(
             "contract_friendly": False,
             "source": "Workday Direct",
         })
+    if malformed:
+        raise WorkdayUnavailable(out)
     return out
 
 

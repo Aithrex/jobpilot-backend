@@ -17,7 +17,7 @@ was found by fingerprinting the employer's own careers page rather than by
 guessing a tenant, then validated through its provider.
 
 Still genuinely unreachable from a plain HTTP client, re-probed the same day and
-deliberately left on the metered path: Google, Meta, IBM, Tesla, Walmart,
+deliberately left on the metered path: Google, Meta, IBM, Tesla,
 Goldman Sachs, American Express, McKinsey (JS shells whose APIs need a browser
 session or a CSRF handshake). UnitedHealth is on Taleo but its portal id is not
 derivable, which `job_ingest_worker` already documents as a configuration gap
@@ -228,8 +228,12 @@ MNC_CATALOG: List[Dict[str, Any]] = [
      "engine": "workday", "tenant": "gartner", "wd_host": "wd5", "site": "EXT"},
 
     # ── retail_consumer ──────────────────────────────────────────────────
+    # Verified on 2026-12-26 from both app host and development network.
+    # WalmartExternal serves public CXS jobs on wd504, not the retired wd5.
     {"display_name": "Walmart", "slug": "walmart", "sector": "retail_consumer",
-     "engine": "aggregator", "aliases": ["wal mart"]},
+     "engine": "workday", "ats": "workday", "tenant": "walmart", "wd_host": "wd504",
+     "site": "WalmartExternal", "verified_site": True, "aggregator_fallback": True,
+     "aliases": ["wal mart"]},
     {"display_name": "Target", "slug": "target", "sector": "retail_consumer",
      "engine": "workday", "tenant": "target", "wd_host": "wd5", "site": "targetcareers"},
     {"display_name": "Nike", "slug": "nike", "sector": "retail_consumer",

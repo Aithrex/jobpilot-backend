@@ -207,6 +207,19 @@ class _BoardProvider(AtsProvider):
         return name
 
     @staticmethod
+    def _listing_rows(ctx: FetchContext, payload: Any, key: str = "") -> List[Dict[str, Any]]:
+        """An explicit empty array is evidence. A failed response is not."""
+        if key:
+            payload = payload.get(key) if isinstance(payload, dict) else None
+        if not isinstance(payload, list):
+            ctx.listing_truncated = True
+            return []
+        rows = [r for r in payload if isinstance(r, dict)]
+        if len(rows) != len(payload):
+            ctx.listing_truncated = True
+        return rows
+
+    @staticmethod
     def _rows(payload: Any, key: str) -> List[Dict[str, Any]]:
         if not isinstance(payload, dict):
             return []
@@ -422,6 +435,7 @@ class GreenhouseProvider(_BoardProvider):
                   ctx: FetchContext) -> Iterator[RawJob]:
         region = self.region_of(endpoint)
         if region is None:
+            ctx.listing_truncated = True
             ctx.log("warning", "greenhouse: unknown region %r for %s; skipped",
                     endpoint.site, endpoint.tenant)
             return
@@ -435,12 +449,14 @@ class GreenhouseProvider(_BoardProvider):
             # `fetch_detail` for the rows that survive the freshness filter,
             # which is far fewer requests than shipping every body every crawl.
             {"content": "false"})
-        for job in self._rows(payload, "jobs"):
+        for job in self._listing_rows(ctx, payload, "jobs"):
             if ctx.should_stop():
+                ctx.listing_truncated = True
                 return
             title = str(job.get("title") or "").strip()
             rid = str(job.get("id") or "").strip()
             if not rid or not title:
+                ctx.listing_truncated = True
                 continue
             # first_published ONLY. `updated_at` is an EDIT timestamp, not a
             # posting date: falling back to it re-dated months-old reqs as
@@ -488,12 +504,11 @@ class GreenhouseProvider(_BoardProvider):
                 return
             status, route = self._eu_board_page(endpoint, ctx, page)
             posts = (route or {}).get("jobPosts") if isinstance(route, dict) else None
-            if not isinstance(posts, dict):
+            if status != 200 or not isinstance(posts, dict):
                 # Page 1 with no listing: unreadable board (404, schema
                 # change). Later page: the walk was cut short.
-                if page > 1:
-                    ctx.listing_truncated = True
-                elif status == 200:
+                ctx.listing_truncated = True
+                if page == 1 and status == 200:
                     ctx.log("warning", "greenhouse-eu: %s page has no jobPosts; "
                             "schema change?", endpoint.tenant)
                 return
@@ -501,9 +516,12 @@ class GreenhouseProvider(_BoardProvider):
                 try:
                     total_pages = max(1, int(posts.get("total_pages") or 1))
                 except (TypeError, ValueError):
+                    ctx.listing_truncated = True
                     total_pages = 1
-            data = [r for r in (posts.get("data") or []) if isinstance(r, dict)]
+            data = self._listing_rows(ctx, posts, "data")
             if not data:
+                if total_pages > 1:
+                    ctx.listing_truncated = True
                 return
             for job in data:
                 if ctx.should_stop():
@@ -511,7 +529,10 @@ class GreenhouseProvider(_BoardProvider):
                     return
                 title = str(job.get("title") or "").strip()
                 rid = str(job.get("id") or "").strip()
-                if not rid or not title or rid in seen:
+                if not rid or not title:
+                    ctx.listing_truncated = True
+                    continue
+                if rid in seen:
                     continue
                 seen.add(rid)
                 # `published_at` is the public board's first-publication
@@ -691,16 +712,14 @@ class LeverProvider(_BoardProvider):
             ctx, f"https://{api}/v0/postings/{endpoint.tenant}",
             {"mode": "json"})
         # Lever answers with a bare LIST, not an object.
-        if not isinstance(payload, list):
-            return
-        for job in payload:
-            if not isinstance(job, dict):
-                continue
+        for job in self._listing_rows(ctx, payload):
             if ctx.should_stop():
+                ctx.listing_truncated = True
                 return
             title = str(job.get("text") or "").strip()
             rid = str(job.get("id") or "").strip()
             if not rid or not title:
+                ctx.listing_truncated = True
                 continue
             posted = from_epoch(job.get("createdAt"))
             if self._too_old(ctx, posted):
@@ -827,8 +846,9 @@ class AshbyProvider(_BoardProvider):
         payload = self._get_json(
             ctx, f"https://api.ashbyhq.com/posting-api/job-board/"
                  f"{endpoint.tenant}")
-        for job in self._rows(payload, "jobs"):
+        for job in self._listing_rows(ctx, payload, "jobs"):
             if ctx.should_stop():
+                ctx.listing_truncated = True
                 return
             # `isListed: false` is a posting the employer has unpublished but
             # not deleted; absent means listed.
@@ -837,6 +857,7 @@ class AshbyProvider(_BoardProvider):
             title = str(job.get("title") or "").strip()
             rid = str(job.get("id") or "").strip()
             if not rid or not title:
+                ctx.listing_truncated = True
                 continue
             posted = to_iso(job.get("publishedAt"))
             if self._too_old(ctx, posted):

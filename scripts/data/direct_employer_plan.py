@@ -37,6 +37,8 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from services.hiring_boards import VERIFIED_HIRING_BOARDS
+
 RESEARCH_DATE = "2026-10-21"
 
 
@@ -889,6 +891,7 @@ SOFTWARE_HIRING = {
 #: domains; it is listed once, under the domain it is best known for.
 TOP_EMPLOYERS: Dict[str, Any] = {
     "software_hiring": list(SOFTWARE_HIRING),
+    "direct_hiring": [b.name for b in VERIFIED_HIRING_BOARDS],
     # November employer-board research: these names must participate in the
     # owner onboarding report as well as carrying a plan and a crawl seed.
     "researched_boards": ["Synopsys", "Charter Communications", "Optum"],
@@ -971,6 +974,13 @@ def _added(*a: Any, **kw: Any) -> Dict[str, Any]:
 
 TOP_EMPLOYER_PLAN: Dict[str, Dict[str, Any]] = {
     **SOFTWARE_HIRING,
+    **{
+        b.name: dict(domain=b.domain, state=b.state, plan="added",
+                     endpoint=_ep(b.vendor, b.tenant), where="career_pages_catalog",
+                     industry=b.industry, checked_at=b.checked_at,
+                     career_url=b.evidence_url, evidence_url=b.evidence_url)
+        for b in VERIFIED_HIRING_BOARDS
+    },
     "Synopsys": dict(domain="synopsys.com", state="FRONTEND", plan="added",
                      endpoint=_ep("radancy_talentbrew", "44408", host="careers.synopsys.com"),
                      where="seed", industry="tech", career_url="https://careers.synopsys.com/",
