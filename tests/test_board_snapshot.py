@@ -189,6 +189,28 @@ class TestRefresh:
         assert bs.load(payload)["fresh"]
         assert bs.refresh_due(now=now)["due"] == 0
 
+    def test_refresh_overlaps_external_io_but_keeps_inventory_serial(self, monkeypatch):
+        from threading import Event
+        started, release = Event(), Event()
+        order = []
+
+        def fake(job_type, payload):
+            if job_type == "mnc_jobs":
+                started.set()
+                if not release.wait(3):
+                    raise TimeoutError
+            else:
+                order.append(job_type)
+                if not started.wait(1):
+                    raise TimeoutError
+                release.set()
+            return _result()
+
+        monkeypatch.setattr(rs, "run_board_source", fake)
+        report = bs.build_user(USER, bs.params_of(_payload()), "sig")
+        assert report == {key: 3 for key in bs.SOURCES}
+        assert order == ["workday_jobs", "career_pages"]
+
     def test_rebuilds_due_boards_only(self, monkeypatch):
         calls = []
 

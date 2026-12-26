@@ -329,3 +329,36 @@ def test_generic_admin_skills_cannot_outscore_occupation(monkeypatch):
                         job={"requirements": req})
     assert got["match_score"] < 50
     assert got["role_alignment"]["cross_domain"]
+
+
+def test_full_retrieval_overlaps_independent_windows_without_changing_order(board, monkeypatch):
+    from services import employer_business_model
+    clock = datetime.now(timezone.utc)
+    monkeypatch.setattr(employer_business_model, "_now", lambda: clock)
+    # Three distinct queries with independent limits. Each observes both
+    # other reads in flight, without timing assertions.
+    import threading
+    board("base", "Software Engineer")
+    board("direct", "React Developer", family="other")
+    board("adjacent", "Cloud Security Engineer", family="other")
+    payload = dict(user_email=EMAIL, board="for_you", titles=["Software Engineer", "React Developer"])
+    original = inv.find_active_fresh
+    barrier = threading.Barrier(3, timeout=2)
+    arrived = []
+    errors = []
+
+    def fetch(**kwargs):
+        if kwargs.get("title_pattern") or kwargs.get("limit") == feed.CANDIDATE_LIMIT:
+            try:
+                barrier.wait()
+                arrived.append(kwargs)
+            except threading.BrokenBarrierError:
+                errors.append("serial retrieval")
+        return original(**kwargs)
+
+    reference = feed.build_feed("workday", payload)
+    monkeypatch.setattr(inv, "find_active_fresh", fetch)
+    result = feed.build_feed("workday", payload)
+    assert not errors and len(arrived) == 3
+    assert all(k["source"] == "workday" and k["include_undated"] for k in arrived)
+    assert result["jobs"] == reference["jobs"]

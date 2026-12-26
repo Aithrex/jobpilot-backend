@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -436,7 +437,7 @@ def _apply_experience_view(row: Dict[str, Any], view: Dict[str, Any]) -> None:
 
 
 def _personal_candidates(titles: List[str], families: List[str], user_email: str,
-                         *, profiles=(), window=None, **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                         *, profiles=(), window=None, load_window=None, **retrieval: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Read the user's level independently of the newest all-level window.
 
     A posted_before cursor loses ties (entire days at some employers).
@@ -462,15 +463,6 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
     # A full all-level window plus the old slices still cut through a
     # senior/staff search. Give the independent level read its own headroom.
     limit = 2 * (CANDIDATE_LIMIT + OWN_LEVEL_SLICE + TITLE_SLICE)
-    # The two slices of the initial family query have independent limits.
-    # When neither filled, adding a level predicate cannot find another row.
-    # All original rows remain in build_feed's union, including unknown levels.
-    complete = False
-    if window is not None and len(window) < CANDIDATE_LIMIT + max(1, CANDIDATE_LIMIT // 5):
-        unknown = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in window)
-        complete = len(window) - unknown < CANDIDATE_LIMIT and unknown < max(1, CANDIDATE_LIMIT // 5)
-    own = [] if complete else read(role_families=families, limit=limit)
-    targets = []
     pattern = title_patterns(titles, cap=52)
     if _hr_systems_only(titles, set(families)):
         from services import fit_score
@@ -485,19 +477,41 @@ def _personal_candidates(titles: List[str], families: List[str], user_email: str
         # Broader profiles retain independent budgets below.
         choices = [_neighbor_titles(families), *pattern]
         combined = "|".join(choices)
-        return own, read(title_pattern=combined if len(combined) <= inv.MAX_TITLE_PATTERN else choices,
-                         limit=TITLE_SLICE)
-    if pattern:
-        targets = read(exclude_families=families, title_pattern=pattern, limit=TITLE_SLICE)
-        undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
-        if not complete and (not own or len(own) - undated >= limit or undated >= max(1, limit // 5)):
-            # Broad profiles can saturate even the level-specific window.
-            targets.extend(read(role_families=families, title_pattern=pattern, limit=TITLE_SLICE))
-    # Keep this budget independent. An adjacent search cannot crowd out a
-    # declared role or turn an escaped search pattern into a truncated regex.
-    neighbors = _neighbor_titles(families)
-    if neighbors:
-        targets.extend(read(exclude_families=families, title_pattern=neighbors, limit=limit))
+        pattern = combined if len(combined) <= inv.MAX_TITLE_PATTERN else choices
+
+    # The direct-title and adjacent-title budgets do not depend on which
+    # postings fill the first window. Overlap their round trips with it.
+    # Keep merge order fixed even when the adjacent read returns first.
+    clinical = families == ["medical_coding"]
+    neighbors = "" if clinical else _neighbor_titles(families)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="board-read") as pool:
+        direct = adjacent_titles = None
+        if pattern:
+            extra = {} if clinical else {"exclude_families": families}
+            direct = pool.submit(read, title_pattern=pattern, limit=TITLE_SLICE, **extra)
+        if neighbors:
+            adjacent_titles = pool.submit(read, exclude_families=families,
+                                          title_pattern=neighbors, limit=limit)
+        if load_window is not None:
+            window.extend(load_window())
+        # The two slices of the initial family query have independent limits.
+        # When neither filled, adding a level predicate cannot find another row.
+        # All original rows remain in build_feed's union, including unknown levels.
+        complete = False
+        if window is not None and len(window) < CANDIDATE_LIMIT + max(1, CANDIDATE_LIMIT // 5):
+            unknown = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in window)
+            complete = len(window) - unknown < CANDIDATE_LIMIT and unknown < max(1, CANDIDATE_LIMIT // 5)
+        own = [] if complete else read(role_families=families, limit=limit)
+        targets = direct.result() if direct else []
+        if clinical:
+            return own, targets
+        if pattern:
+            undated = sum(d.get("posted_at_confidence") == inv.CONFIDENCE_UNKNOWN for d in own)
+            if not complete and (not own or len(own) - undated >= limit or undated >= max(1, limit // 5)):
+                # Even the level-specific window may be full.
+                targets.extend(read(role_families=families, title_pattern=pattern, limit=TITLE_SLICE))
+        if adjacent_titles:
+            targets.extend(adjacent_titles.result())
     # Keep a separate bounded budget for nonstandard titles in adjacent
     # fields. Require both the specialty and the applied skills on ONE CV.
     from services import fit_score
@@ -1272,19 +1286,25 @@ def dedupe_key_of(row: Dict[str, Any]) -> str:
     return f"row|{id(row)}"
 
 
+def _look_alike_role(row: Dict[str, Any]) -> str:
+    from services import job_inventory_service as inv
+
+    employer = (str(row.get("canonical_employer_id") or "")
+                or inv.employer_id_of(row.get("company")))
+    title = _title_key(row.get("title"))
+    return employer + "|" + title if employer and title else ""
+
+
 def look_alike_key_of(row: Dict[str, Any]) -> str:
     """Company + title + city, normalized for display. A REVIEW HINT only -
     never an identity (see `dedupe_key_of`)."""
     from services import job_inventory_service as inv
 
-    location = str(row.get("location") or "").strip()
-    employer = (str(row.get("canonical_employer_id") or "")
-                or inv.employer_id_of(row.get("company")))
-    title = _title_key(row.get("title"))
-    if not (employer and title):
+    role = _look_alike_role(row)
+    if not role:
         return ""
-    return "|".join((employer, title,
-                     inv.normalize_location(location)["key"] if location else ""))
+    location = str(row.get("location") or "").strip()
+    return role + "|" + (inv.normalize_location(location)["key"] if location else "")
 
 
 def _dedupe(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1381,16 +1401,32 @@ def _flag_look_alikes(rows: List[Dict[str, Any]]) -> None:
     """Stamp `possible_duplicate_of` (the earlier card's job_id) on a card that
     shares company + title + city with an earlier card of a DIFFERENT
     identity. Nothing is removed or reordered."""
-    first: Dict[str, Dict[str, Any]] = {}
+    from services import job_inventory_service as inv
+
+    # Only roles seen twice can be look-alikes. Location normalization may
+    # consult the foreign city gazetteer, so reuse it for equal display strings
+    # within this batch. Keep exact requisition identities and row order intact.
+    groups: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
-        key = look_alike_key_of(row)
-        if not key:
+        role = _look_alike_role(row)
+        if role:
+            groups.setdefault(role, []).append(row)
+
+    locations = {"": ""}
+    for group in groups.values():
+        if len(group) < 2:
             continue
-        prev = first.get(key)
-        if prev is None:
-            first[key] = row
-        elif prev.get("job_id") and prev.get("job_id") != row.get("job_id"):
-            row["possible_duplicate_of"] = prev.get("job_id")
+        first: Dict[str, Dict[str, Any]] = {}
+        for row in group:
+            location = str(row.get("location") or "").strip()
+            if location not in locations:
+                locations[location] = inv.normalize_location(location)["key"]
+            key = locations[location]
+            prev = first.get(key)
+            if prev is None:
+                first[key] = row
+            elif prev.get("job_id") and prev.get("job_id") != row.get("job_id"):
+                row["possible_duplicate_of"] = prev.get("job_id")
 
 
 def _window_counts(jobs: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -1548,39 +1584,37 @@ def build_feed(source: str, payload: Dict[str, Any], *,
             senior_years_limit=_senior_limit(experience),
             title_pattern=fit_score.HR_PLATFORM if hr_systems else None,
         )
-    try:
-        docs = inv.find_active_fresh(
-            source=None if source == SOURCE_CAREER else source,
-            sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
-            role_families=families or None,
-            industries=industries or None,
-            tenants=companies or None,
-            max_age_days=min(7, WINDOW_DAYS) if preview else WINDOW_DAYS,
-            work_mode="remote" if remote_only else None,
-            limit=128 if preview else CANDIDATE_LIMIT,
-            # The authenticated tabs are a browse surface, not the guest
-            # freshness promise, so a posting whose vendor publishes no date
-            # belongs here - ranked below every dated row, never hidden.
-            include_undated=not preview,
-            **preview_filters,
-        )
-    except Exception as exc:
-        logger.warning("inventory_feed: retrieval failed for %s: %s",
-                       source, type(exc).__name__)
-        return None
-    window = docs
     retrieval = dict(source=None if source == SOURCE_CAREER else source,
                      sources=CAREER_FEED_SOURCES if source == SOURCE_CAREER else None,
                      industries=industries or None, tenants=companies or None,
                      work_mode="remote" if remote_only else None)
+
+    def load_window():
+        return inv.find_active_fresh(
+            **retrieval, role_families=families or None,
+            max_age_days=min(7, WINDOW_DAYS) if preview else WINDOW_DAYS,
+            limit=128 if preview else CANDIDATE_LIMIT,
+            # Full boards include an independent slice of undated listings.
+            include_undated=not preview, **preview_filters,
+        )
+
+    try:
+        if personalized and not preview:
+            window = []
+            own, targets = _personal_candidates(
+                titles, families, user_email, window=window, load_window=load_window,
+                profiles=profile.get("_profiles") or (), **retrieval)
+        else:
+            window = load_window()
+    except Exception as exc:
+        logger.warning("inventory_feed: retrieval failed for %s: %s",
+                       source, type(exc).__name__)
+        return None
     if preview:
         if not window:
             return None
         own, targets = [], []
-    elif personalized:
-        own, targets = _personal_candidates(titles, families, user_email, window=window,
-                                            profiles=profile.get("_profiles") or (), **retrieval)
-    else:
+    elif not personalized:
         own = _own_level_slice(window, user_email, role_families=families or None, **retrieval)
         targets = _title_slice(window, titles, families, user_email, **retrieval)
     extras = [] if preview else _family_slices(window, families, **retrieval)
