@@ -47,6 +47,8 @@ Public API:
 from __future__ import annotations
 
 import hashlib
+import pickle
+import zlib
 import logging
 import os
 import html
@@ -55,6 +57,9 @@ import threading
 from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from bson import BSON
+from bson.errors import BSONError
 
 from services import jd_field_model, jd_level_evidence, jd_profile, role_focus
 
@@ -230,6 +235,7 @@ BANDS: Sequence[Tuple[int, str]] = (
 _DASHES = dict.fromkeys(map(ord, "‐‑‒–—―−"), "-")
 _QUOTES = {ord("‘"): "'", ord("’"): "'", ord("“"): '"', ord("”"): '"'}
 _TAG_RE = re.compile(r"<[^>]+>")
+_SPACE_RUN = re.compile(r"  |[\t\r\f\v]|\n\n")
 
 
 def _norm(text: Any) -> str:
@@ -244,7 +250,11 @@ def _norm(text: Any) -> str:
         s = html.unescape(s)
     if "<" in s and ">" in s:
         s = _TAG_RE.sub("\n", s)
-    s = s.translate(_DASHES).translate(_QUOTES).lower()
+    if not s.isascii():
+        s = s.translate(_DASHES).translate(_QUOTES)
+    s = s.lower()
+    if not _SPACE_RUN.search(s):
+        return s
     s = re.sub(r"[ \t\r\f\v]+", " ", s)
     return re.sub(r"\n{2,}", "\n", s)
 
@@ -3741,8 +3751,12 @@ def effective_role_family(reqs: Dict[str, Any], job_title: Any) -> Optional[str]
     return job_fam
 
 
+# None is a real result for an unclassified posting.
+_FAMILY_UNSET = object()
+
+
 def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
-                job_tax: Optional[Dict[str, Any]] = None
+                job_tax: Optional[Dict[str, Any]] = None, *, job_family=_FAMILY_UNSET
                 ) -> Tuple[float, str, bool, Dict[str, Any]]:
     """(points, detail, unrelated_flag, alignment)
 
@@ -3794,7 +3808,7 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
     # unrelated, that is real evidence and it is used. Taxonomy leads; legacy
     # only speaks when taxonomy is silent.
     if tier == "unknown":
-        legacy = _legacy_role_tier(reqs, prof, job_title)
+        legacy = _legacy_role_tier(reqs, prof, job_title, job_family=job_family)
         if legacy is not None:
             tier, weight, legacy_detail = legacy
             align = dict(align)
@@ -3807,7 +3821,7 @@ def _score_role(reqs: Dict[str, Any], prof: Dict[str, Any], job_title: str,
     # A weak taxonomy must not turn generic administrative overlap into
     # strong occupational evidence. Require a positive signal on BOTH sides.
     if tier == "unknown" and prof.get("families"):
-        family = effective_role_family(reqs, job_title)
+        family = effective_role_family(reqs, job_title) if job_family is _FAMILY_UNSET else job_family
         technical = {"software_engineering", "devops", "data_engineering", "data_science",
                      "security", "qa"}
         other = {"medical_coding", "accounting", "legal", "sales", "retail", "nursing", "allied_health",
@@ -4009,14 +4023,14 @@ def _specialty_tier(job_fam: str, job_title: str,
 
 
 def _legacy_role_tier(reqs: Dict[str, Any], prof: Dict[str, Any],
-                      job_title: str) -> Optional[Tuple[str, float, str]]:
+                      job_title: str, *, job_family=_FAMILY_UNSET) -> Optional[Tuple[str, float, str]]:
     """`(tier, weight, detail)` from the 32-key legacy families, or None.
 
     Returns None unless BOTH sides classify — an absent legacy family is the
     same non-answer as an absent taxonomy family, and turning it into
     "unrelated" is exactly the mistake this whole module is correcting.
     """
-    job_fam = effective_role_family(reqs, job_title)
+    job_fam = effective_role_family(reqs, job_title) if job_family is _FAMILY_UNSET else job_family
     fams = prof.get("families") or set()
     if not job_fam or not fams:
         return None
@@ -4581,11 +4595,11 @@ def _hard_constraints(reqs: Dict[str, Any], prof: Dict[str, Any],
     """
     out: List[Dict[str, Any]] = []
     text = prof.get("all_text") or ""
-    titles_text = _norm(" | ".join(prof.get("titles") or []))
 
     license_ok: Optional[bool] = None
     named = reqs.get("licenses") or []
     if named:
+        titles_text = _norm(" | ".join(prof.get("titles") or []))
         results: List[Optional[bool]] = []
         for entry in named:
             # Older stored profiles normalized underscores to hyphens.
@@ -4872,7 +4886,8 @@ def _prepare_job(job: Dict[str, Any]) -> Dict[str, Any]:
         if focus:
             reqs = dict(reqs, focus_area=focus)
     return dict(job=job, reqs=reqs, job_title=job_title, job_location=job_location,
-                years=years, preferred_only=preferred_only, job_tax=job_taxonomy(job, reqs, job_title))
+                years=years, preferred_only=preferred_only, job_tax=job_taxonomy(job, reqs, job_title),
+                job_family=effective_role_family(reqs, job_title))
 
 
 def _resolve_choices(skills, groups, prof):
@@ -4899,7 +4914,8 @@ def _resolve_choices(skills, groups, prof):
 
 def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str, Any],
                     job_title: str, job_location: str, years: Dict[str, Any],
-                    preferred_only: bool, job_tax: Dict[str, Any]) -> Dict[str, Any]:
+                    preferred_only: bool, job_tax: Dict[str, Any],
+                    job_family: Optional[str]) -> Dict[str, Any]:
     jd = reqs.get("jd") or {}
     degree_path = (jd.get("education") or {}).get("masters_waives_years")
     if degree_path and (prof.get("degree_level") or 0) >= 3:
@@ -4911,7 +4927,7 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
         reqs = dict(reqs, required_skills=required, preferred_skills=preferred)
 
     role_pts, role_detail, unrelated, alignment = _score_role(
-        reqs, prof, job_title, job_tax)
+        reqs, prof, job_title, job_tax, job_family=job_family)
     req_cov, req_covered, req_missing = _coverage(required, prof)
     req_pts = (req_cov * COMPONENT_MAX["required_skills"]) if required else 0.0
     pref_cov, pref_covered, pref_missing = _coverage(preferred, prof)
@@ -5002,7 +5018,7 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
     # is unknown. Require several actual asks and evidence of both fields.
     if (not focus and alignment.get("tier") in ("unknown", "adjacent_family") and len(required) >= _MIN_COVERAGE_DENOM
             and reqs.get("requirements_source") not in ("none", "preferred_only")):
-        family = effective_role_family(reqs, job_title)
+        family = job_family
         backgrounds = set(prof.get("families") or ())
         # Payroll is specific evidence for payroll work, but it is a shared
         # administrative duty on store management and sales descriptions.
@@ -5139,7 +5155,7 @@ def _score_prepared(prof: Dict[str, Any], *, job: Dict[str, Any], reqs: Dict[str
             "requirements_source": reqs.get("requirements_source"),
             # The family the score was computed from, which is not always the
             # one stored on the posting — see `effective_role_family`.
-            "job_role_family": effective_role_family(reqs, job_title),
+            "job_role_family": job_family,
             "resume_role_families": sorted(prof.get("families") or set()),
             "resume_years": prof.get("years"),
             "required_years": reqs.get("required_years"),
@@ -5358,8 +5374,12 @@ def _profiles_cache_put(key: Tuple[str, str], value: List[Dict[str, Any]]) -> No
 
 def reset_profiles_cache() -> None:
     """Test hook / explicit invalidation (the cache is otherwise process-wide)."""
+    global _BOARD_SCORE_BYTES
     with _PROFILES_LOCK:
         _PROFILES_CACHE.clear()
+    with _BOARD_SCORE_LOCK:
+        _BOARD_SCORES.clear()
+        _BOARD_SCORE_BYTES = 0
 
 
 def load_profiles_for_user(user_email: str) -> List[Dict[str, Any]]:
@@ -5462,6 +5482,56 @@ def best_profile_meta(profiles: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+# One process, no database writes. The inventory is still read and filtered
+# on every scan. Only the pure comparison of an unchanged posting against
+# the exact ordered set of prepared resumes can be reused.
+_BOARD_SCORES = OrderedDict()
+_BOARD_SCORE_LOCK = threading.Lock()
+_BOARD_SCORE_LIMIT = 56 * 1024 * 1024
+_BOARD_SCORE_BYTES = 0
+
+
+def board_score_namespace(email, profiles):
+    if not email or not profiles:
+        return None
+    try:
+        # Only hash the inputs. Neither the email nor the profiles are stored.
+        return hashlib.sha256(pickle.dumps((FIT_SCORE_VERSION, email, profiles))).digest()
+    except (TypeError, ValueError, pickle.PickleError, AttributeError, RecursionError):
+        return None
+
+
+def _board_score_read(namespace, posting):
+    try:
+        key = hashlib.sha256(namespace + pickle.dumps(posting)).digest()
+    except (TypeError, ValueError, pickle.PickleError, AttributeError, RecursionError):
+        return None, None
+    with _BOARD_SCORE_LOCK:
+        data = _BOARD_SCORES.get(key)
+        if data is not None:
+            _BOARD_SCORES.move_to_end(key)
+    # Each caller gets independent nested data, including evidence and caps.
+    return key, BSON(zlib.decompress(data)).decode() if data is not None else None
+
+
+def _board_score_write(key, verdict):
+    global _BOARD_SCORE_BYTES
+    try:
+        data = BSON.encode(verdict)
+    except (BSONError, OverflowError, TypeError, ValueError):
+        return
+    if len(data) > 64 * 1024:
+        return
+    data = zlib.compress(data, 1)
+    with _BOARD_SCORE_LOCK:
+        if key in _BOARD_SCORES:
+            return
+        _BOARD_SCORES[key] = data
+        _BOARD_SCORE_BYTES += len(data)
+        while _BOARD_SCORE_BYTES > _BOARD_SCORE_LIMIT or len(_BOARD_SCORES) > 32768:
+            _BOARD_SCORE_BYTES -= len(_BOARD_SCORES.popitem(last=False)[1])
+
+
 def score_one_best(
     profiles: List[Dict[str, Any]],
     *,
@@ -5469,6 +5539,7 @@ def score_one_best(
     title: str = "",
     job: Optional[Dict[str, Any]] = None,
     location: str = "",
+    _board_namespace: Optional[bytes] = None,
 ) -> Optional[Dict[str, Any]]:
     """`score_one` against every resume in the set; the BEST verdict wins.
 
@@ -5489,6 +5560,11 @@ def score_one_best(
     posting.setdefault("title", title)
     if location:
         posting.setdefault("location", location)
+    key = None
+    if _board_namespace is not None:
+        key, hit = _board_score_read(_board_namespace, posting)
+        if hit is not None:
+            return hit
     try:
         prepared = _prepare_job(posting)
     except Exception as exc:
@@ -5501,6 +5577,7 @@ def score_one_best(
                 profile = _profile_from_skills([], None, None)
             verdict = _score_prepared(profile, **prepared)
         except Exception as exc:
+            key = None  # Retry this resume next time even if another one wins.
             logger.warning("fit_score: scoring failed for resume %s: %s",
                            entry.get("resume_id"), type(exc).__name__)
             continue
@@ -5514,4 +5591,6 @@ def score_one_best(
             best = verdict
     if best is not None and len(profiles) > 1:
         best["scored_across_resumes"] = len(profiles)
+    if key is not None and best is not None:
+        _board_score_write(key, best)
     return best

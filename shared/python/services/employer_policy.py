@@ -331,7 +331,7 @@ def annotate(row: Dict[str, Any], *, now: Optional[datetime] = None,
 
 
 def reasons_for(row: Dict[str, Any], exclude: Dict[str, bool], *,
-                strict: bool = False) -> List[str]:
+                strict: bool = False, recognition: Optional[Dict[str, bool]] = None) -> List[str]:
     """Every preference reason this row matches under `exclude` (ordered).
 
     Owner decision 2026-10-24 (final): the board shows company career pages
@@ -350,10 +350,25 @@ def reasons_for(row: Dict[str, Any], exclude: Dict[str, bool], *,
     purpose = str(prof.get("purpose") or "unknown")
     internal = rel == "own_role"
     marketplace_board = str(row.get("board_kind") or "").lower() == "marketplace"
-    from services import employer_business_model as ebm
-    recognized = not strict and any(ebm.is_recognized(n) for n in (
-        row.get("employer_name"), row.get("company"), row.get("employer_display_name"))
-        if n)
+    # Recognition can only waive a staffing, consulting or placement exclusion.
+    # Many thousands of postings share a printed name. Keep the memo local to
+    # the batch and still check alternate printed names on each row.
+    recognized = False
+    if not strict and (kind in ("staffing", "consultancy") or rel in ("named_client", "undisclosed_client")):
+        from services import employer_business_model as ebm
+        for field in ("employer_name", "company", "employer_display_name"):
+            name = row.get(field)
+            if not name:
+                continue
+            key = str(name)
+            if recognition is None:
+                recognized = ebm.is_recognized(key)
+            else:
+                if key not in recognition:
+                    recognition[key] = ebm.is_recognized(key)
+                recognized = recognition[key]
+            if recognized:
+                break
     engineering_design = model.get("subtype") == "engineering_design_services"
     hits: List[str] = []
     if exclude.get("staffing") and kind == "staffing" and not internal and not recognized:
@@ -429,12 +444,13 @@ def apply(rows: Sequence[Dict[str, Any]], prefs: Optional[Dict[str, Any]] = None
     preset = block["preset"]
     exclude = block["exclude"]
     kept: List[Dict[str, Any]] = []
+    recognition: Dict[str, bool] = {}
     ownership = _board_ownership() if (rows and resolve and _resolve_trust_fn()[0]) else None
     for row in rows:
         annotate(row, now=now, ownership=ownership)
         block["examined"] += 1
         av = row["availability"]
-        reasons = (reasons_for(row, exclude, strict=preset == PRESET_STRICT)
+        reasons = (reasons_for(row, exclude, strict=preset == PRESET_STRICT, recognition=recognition)
                    if preset != PRESET_OFF else [])
         charged: Optional[str] = None
         if preset != PRESET_OFF and av.get("state") == pp.AV_CLOSED:

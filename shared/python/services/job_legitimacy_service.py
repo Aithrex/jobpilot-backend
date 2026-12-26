@@ -49,6 +49,7 @@ import codecs
 import logging
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,13 @@ def _registrable(value: Any) -> str:
         return ""
 
 
+@lru_cache(maxsize=2048)
+def _vendor_of_parsed_host(host: str) -> str:
+    """Only static vendor labels are reusable. Parse every URL and evaluate
+    its userinfo, employer, ownership and warning evidence independently."""
+    return ats_vendor_of_host(host)
+
+
 def _url_findings(url: str, employer_domain: str) -> List[Tuple[str, str]]:
     """[(code, evidence)] for one URL. Pure, no DNS."""
     out: List[Tuple[str, str]] = []
@@ -248,7 +256,7 @@ def _url_findings(url: str, employer_domain: str) -> List[Tuple[str, str]]:
             if re.search(r"[a-z0-9-]+\.[a-z]{2,}", userinfo):
                 out.append((W_DECEPTIVE_URL, shown))
     host = _url_host(raw)
-    if not host or ats_vendor_of_host(host):
+    if not host or _vendor_of_parsed_host(host):
         return out
     if employer_domain and _host_matches(host, employer_domain):
         return out

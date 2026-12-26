@@ -1448,6 +1448,46 @@ _STACK_PATTERNS: List[Tuple[str, str, re.Pattern]] = [
 _SPEC_PATTERNS: List[Tuple[str, str, re.Pattern]] = [
     (fam, spec, _compile_alternation(phrases)) for fam, spec, phrases in _SPEC_RULES
 ] + _STACK_PATTERNS
+# A literal specialty phrase can only match when its first word is
+# present. Index that necessary condition, then run the original regex in
+# its original priority order. Keep regex phrases and stack rules unfiltered.
+_SPEC_BY_WORD: Dict[str, Set[int]] = {}
+_ALWAYS_SCAN = set(range(len(_SPEC_RULES), len(_SPEC_PATTERNS)))
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _index_specialties():
+    for idx, (_, _, phrases) in enumerate(_SPEC_RULES):
+        for phrase in phrases:
+            word = _WORD_RE.match(phrase.lower())
+            if not word or "\\" in phrase or not phrase.isascii():
+                _ALWAYS_SCAN.add(idx)
+                break
+            first = word[0]
+            for suffix in ("", "s", "es") if word.end() == len(phrase) else ("",):
+                _SPEC_BY_WORD.setdefault(first + suffix, set()).add(idx)
+
+
+_index_specialties()
+
+
+def _specialty_spans(blob: str) -> List[Tuple[str, str, str, int, int]]:
+    """Use the word index only for short, normalized title and skill text."""
+    if len(blob) <= 512 and blob.isascii():
+        possible = _ALWAYS_SCAN.copy()
+        for word in _WORD_RE.findall(blob.lower()):
+            possible.update(_SPEC_BY_WORD.get(word, ()))
+        patterns = (_SPEC_PATTERNS[i] for i in sorted(possible))
+    else:
+        patterns = _SPEC_PATTERNS
+    spans = []
+    for fam, spec, pattern in patterns:
+        m = pattern.search(blob)
+        if m:
+            spans.append((fam, spec, m.group(0), m.start(), m.end()))
+    return spans
+
+
 _NON_TECH_RE = _compile_alternation(_NON_TECH_CATEGORY.keys())
 
 # Titles that name no discipline. Historically these were either dropped
@@ -2058,8 +2098,11 @@ def _norm(text: Any) -> str:
     NFKD + dropping the combining marks is the standard fold and it is what
     `normalize_country` already does for the same reason.
     """
-    s = unicodedata.normalize("NFKD", str(text or "").lower())
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = str(text or "").lower()
+    if not s:
+        return ""
+    if not s.isascii():
+        s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
     s = s.replace("&", " and ").replace("\u00df", "ss")
     s = re.sub(r"[‐-―]", "-", s)
     s = re.sub(r"[^a-z0-9+#./\-\s]", " ", s)
@@ -2514,11 +2557,7 @@ def classify(
         return result
 
     # ---- 1. positive specialty matches on the TITLE ------------------------
-    spanned: List[Tuple[str, str, str, int, int]] = []
-    for fam, spec, pattern in _SPEC_PATTERNS:
-        m = pattern.search(title_blob)
-        if m:
-            spanned.append((fam, spec, m.group(0), m.start(), m.end()))
+    spanned = _specialty_spans(title_blob)
     title_hits = _dedupe_overlapping(spanned)
 
     # ---- 1b. the same title with its packaging removed ---------------------
@@ -2732,12 +2771,7 @@ def classify(
     # ---- 3. ambiguous title: look for evidence -----------------------------
     ambiguous = bool(_AMBIGUOUS_TITLE_RE.search(title_blob))
     corpus = " ".join(x for x in (body_blob, dept_blob, skills_blob) if x)
-    body_spanned: List[Tuple[str, str, str, int, int]] = []
-    if corpus:
-        for fam, spec, pattern in _SPEC_PATTERNS:
-            m = pattern.search(corpus)
-            if m:
-                body_spanned.append((fam, spec, m.group(0), m.start(), m.end()))
+    body_spanned = _specialty_spans(corpus) if corpus else []
     body_hits = _dedupe_overlapping(body_spanned)
 
     tech_terms = _skills_in(corpus, limit=12)

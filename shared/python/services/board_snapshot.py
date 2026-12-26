@@ -35,6 +35,7 @@ import logging
 import os
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -391,7 +392,7 @@ def _is_due(email: str, sig: str, tz: int, now: datetime, db) -> bool:
 
 
 def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
-    """Rebuild every tab of one user's board, one tab at a time."""
+    """Overlap external employer checks with the two serial inventory builds."""
     from services.resume_service import run_board_source
 
     payload = dict(params, user_email=email, board=BOARD_FOR_YOU, force_refresh=False)
@@ -399,32 +400,48 @@ def build_user(email: str, params: Dict[str, Any], sig: str) -> Dict[str, Any]:
     inventory_tabs = {}
     measurement = None
     build_seconds = 0.0
-    for key, job_type in SOURCES.items():
+    wall_start = time.monotonic()
+    partial = 0
+
+    def timed_build(job_type):
         started = time.monotonic()
-        try:
-            result = run_board_source(job_type, dict(payload))
-        except Exception as exc:
-            logger.warning("board refresh: %s for %s failed: %s",
-                           key, email[:3] + "***", type(exc).__name__)
-            report[key] = "failed"
-            continue
-        took = time.monotonic() - started
-        if isinstance(result, dict) and result.get("ok") is not False:
-            saved = save(email, key, sig, result, built_by="refresh", seconds=took)
-            if key == "careers":
-                measurement = saved
-            report[key] = len(result.get("jobs") or [])
-            if key in {"careers", "workday"}:
-                inventory_tabs[key] = result.get("jobs") or []
-                build_seconds += took
-                try:
-                    from services import opportunity_recall
-                    opportunity_recall.audit(email, key, result.get("jobs") or [])
-                except Exception as exc:
-                    logger.warning("board recall audit unavailable source=%s error=%s",
-                                   key, type(exc).__name__)
-        else:
-            report[key] = "empty"
+        result = run_board_source(job_type, dict(payload))
+        return result, time.monotonic() - started
+
+    # Keep one board in flight. Only external I/O gets its own lane, so this
+    # does not fan out the CPU-heavy inventory scans or add provider requests.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        external = pool.submit(timed_build, SOURCES["mncs"])
+        for key, job_type in SOURCES.items():
+            try:
+                result, took = external.result() if key == "mncs" else timed_build(job_type)
+            except Exception as exc:
+                logger.warning("board refresh: %s for %s failed: %s",
+                               key, email[:3] + "***", type(exc).__name__)
+                report[key] = "failed"
+                continue
+            if isinstance(result, dict) and result.get("ok") is not False:
+                if (result.get("errors") or (result.get("diagnostics") or {}).get("task_errors")
+                        or (result.get("tenants_done") or 0) < (result.get("tenants_total") or 0)):
+                    partial += 1
+                saved = save(email, key, sig, result, built_by="refresh", seconds=took)
+                if key == "careers":
+                    measurement = saved
+                report[key] = len(result.get("jobs") or [])
+                if key in {"careers", "workday"}:
+                    inventory_tabs[key] = result.get("jobs") or []
+                    build_seconds += took
+                    try:
+                        from services import opportunity_recall
+                        opportunity_recall.audit(email, key, result.get("jobs") or [])
+                    except Exception as exc:
+                        logger.warning("board recall audit unavailable source=%s error=%s",
+                                       key, type(exc).__name__)
+            else:
+                report[key] = "empty"
+    logger.info("board refresh wall_ms=%d partial_sources=%d failed_sources=%d",
+                round((time.monotonic() - wall_start) * 1000), partial,
+                sum(value in ("empty", "failed") for value in report.values()))
     try:
         from services import discovery_health
         discovery_health.review_board(_db(), email, sig, params, inventory_tabs, build_seconds, measurement)
