@@ -270,6 +270,8 @@ class TestRoutes:
         body = {k: v for k, v in payload.items() if k not in ("user_email", "board")}
         resp = call("/api/jobs/board/snapshot", body)
         assert resp.status_code == 200
+        assert resp.headers["Server-Timing"].startswith("board;dur=")
+        assert float(resp.headers["Server-Timing"].split("=")[1]) >= 0
         data = resp.get_json()
         assert data["available"] is True and data["fresh"] is True
         assert current_db()[bs.REQUESTS].find_one({"_id": USER})["params"]["titles"] == payload["titles"]

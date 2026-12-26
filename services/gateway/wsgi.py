@@ -6,8 +6,8 @@ the request-body cap the service factories set.
 
     gunicorn -c infra/compose/gunicorn.conf.py services.gateway.wsgi:app
 
-Async jobs run on a bounded pool in this process (ResumeService.invoke_async);
-there is no Lambda self-invoke here because AWS_LAMBDA_FUNCTION_NAME is unset.
+ResumeService.invoke_async uses a separate child for full inventory scans
+on the Oracle deployment. Other jobs use the bounded thread pool.
 """
 import logging
 import os

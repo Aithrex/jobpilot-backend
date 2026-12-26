@@ -6,6 +6,7 @@ User endpoints require a JWT. The Muse webhook uses a dedicated machine credenti
 """
 import logging
 import re
+import time
 
 from flask import Blueprint, Response, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
@@ -732,6 +733,7 @@ def board_snapshot_read():
     can return preview=true, fresh=false and a small provisional result.
     The client must still run all three scans and replace provisional rows.
     """
+    started = time.monotonic()
     client_ip = get_client_ip(request)
     if get_rate_limiter().is_rate_limited(f"jobs_board_snapshot:{client_ip}",
                                           max_requests=60, window_seconds=300):
@@ -753,7 +755,14 @@ def board_snapshot_read():
         from services import board_snapshot
         if payload["titles"]:
             board_snapshot.record_request(payload)
-        return jsonify(board_snapshot.load(payload, include_preview=data.get("include_preview") is True)), 200
+        board = board_snapshot.load(payload, include_preview=data.get("include_preview") is True)
+        response = jsonify(board)
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        response.headers["Server-Timing"] = f"board;dur={elapsed_ms}"
+        kind = "preview" if board.get("preview") else "stored" if board.get("available") else "empty"
+        logger.info("board snapshot kind=%s duration_ms=%s bytes=%s",
+                    kind, elapsed_ms, response.content_length)
+        return response, 200
     except Exception as e:
         # A missing snapshot is a normal answer; so is a broken read. The
         # client falls back to scanning either way.
@@ -828,10 +837,8 @@ def workday_search():
     }
     _record_board_request(payload)
     try:
-        from services.resume_service import get_resume_service, ResumeService
-        svc = get_resume_service()
-        job_id = svc.create_job("workday_jobs", payload, user_email=user_email)
-        ResumeService.invoke_async(job_id, "workday_jobs", payload)
+        from services import board_scan
+        job_id = board_scan.submit("workday_jobs", payload)
         return jsonify({"job_id": job_id}), 202
     except Exception as e:
         logger.error(f"Workday search submit error: {e}")
@@ -1117,10 +1124,8 @@ def career_pages_search():
     }
     _record_board_request(payload)
     try:
-        from services.resume_service import get_resume_service, ResumeService
-        svc = get_resume_service()
-        job_id = svc.create_job("career_pages", payload, user_email=payload["user_email"])
-        ResumeService.invoke_async(job_id, "career_pages", payload)
+        from services import board_scan
+        job_id = board_scan.submit("career_pages", payload)
         return jsonify({"job_id": job_id}), 202
     except Exception as e:
         logger.error(f"Career pages search submit error: {e}")
@@ -1176,10 +1181,8 @@ def mnc_search():
     }
     _record_board_request(payload)
     try:
-        from services.resume_service import get_resume_service, ResumeService
-        svc = get_resume_service()
-        job_id = svc.create_job("mnc_jobs", payload, user_email=payload["user_email"])
-        ResumeService.invoke_async(job_id, "mnc_jobs", payload)
+        from services import board_scan
+        job_id = board_scan.submit("mnc_jobs", payload)
         return jsonify({"job_id": job_id}), 202
     except Exception as e:
         logger.error(f"MNC search submit error: {e}")

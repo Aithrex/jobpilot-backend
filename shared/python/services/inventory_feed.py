@@ -35,6 +35,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from functools import cached_property
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -1406,8 +1407,44 @@ def _window_counts(jobs: List[Dict[str, Any]]) -> Dict[str, int]:
     return counts
 
 
+class PreviewInputs:
+    """Lazy reads shared by the two tabs of one personalized preview only."""
+
+    def __init__(self, email: str):
+        self.email = email
+
+    @cached_property
+    def resume(self):
+        from services.workday_jobs_service import _load_resume_profile
+        return _load_resume_profile(self.email)
+
+    @cached_property
+    def profile(self):
+        return _build_profile(self.email, *self.resume)
+
+    @cached_property
+    def experience(self):
+        from services import experience_view
+        return experience_view.for_user(self.email)
+
+    @cached_property
+    def policy(self):
+        from services import employer_policy
+        return employer_policy.get_prefs(self.email)
+
+    @cached_property
+    def classifier(self):
+        from services import company_type
+        return company_type.Classifier()
+
+    @cached_property
+    def needs_sponsorship(self):
+        return requires_sponsorship(self.email)
+
+
 def build_feed(source: str, payload: Dict[str, Any], *,
-               preview_until: Optional[float] = None) -> Optional[Dict[str, Any]]:
+               preview_until: Optional[float] = None,
+               preview_inputs: Optional[PreviewInputs] = None) -> Optional[Dict[str, Any]]:
     """Serve one feed tab from inventory, or None when it cannot.
 
     Small slices normally defer to the live crawl. Workday listings supplied
@@ -1448,7 +1485,9 @@ def build_feed(source: str, payload: Dict[str, Any], *,
     user_email = str(payload.get("user_email") or "")
     tz_offset = _clamp_tz_offset(payload.get("tz_offset_minutes"))
 
-    skills, resume_years = _load_resume_profile(user_email)
+    if preview_inputs and (preview_until is None or not user_email or user_email != preview_inputs.email):
+        raise ValueError("Preview inputs must belong to the same personalized preview")
+    skills, resume_years = preview_inputs.resume if preview_inputs else _load_resume_profile(user_email)
     if not user_email:
         payload_skills = [str(s).strip() for s in (payload.get("resume_skills") or [])
                           if str(s or "").strip()]
@@ -1463,7 +1502,7 @@ def build_feed(source: str, payload: Dict[str, Any], *,
     # Built BEFORE retrieval: its role families widen the query (the pool was
     # the feed's binding constraint, not the ranking), and reusing the same
     # object for scoring means the resume is loaded and analysed once.
-    profile = _build_profile(user_email, skills, resume_years)
+    profile = preview_inputs.profile if preview_inputs else _build_profile(user_email, skills, resume_years)
     # The saved search can predate a change in preferences, and generated
     # titles can omit a declared role. Allow all 12 targets alongside the
     # 40 search phrases, only for the personalized board.
@@ -1501,7 +1540,7 @@ def build_feed(source: str, payload: Dict[str, Any], *,
         # Reuse the indexed role/cost/date path. The full scan separately
         # recovers undated, misclassified and adjacent roles and older jobs.
         from services import experience_view
-        experience = experience_view.for_user(user_email)
+        experience = preview_inputs.experience if preview_inputs else experience_view.for_user(user_email)
         bands = [b for b, level in experience_view._VIEW_OF_BAND.items()
                  if level in (experience.get("levels") or [])]
         preview_filters = dict(
@@ -1564,7 +1603,8 @@ def build_feed(source: str, payload: Dict[str, Any], *,
     # fields the tab row does not), annotated onto each row, and enforced
     # BEFORE `_dedupe` so an excluded copy can never win a dedupe group.
     from services import employer_policy as ep
-    policy_prefs = ep.get_prefs(user_email) if user_email else ep.default_prefs()
+    policy_prefs = preview_inputs.policy if preview_inputs else (
+        ep.get_prefs(user_email) if user_email else ep.default_prefs())
     allowed_docs, policy_block = ep.apply(docs, policy_prefs)
     allowed_ids = {id(d) for d in allowed_docs}
 
@@ -1659,7 +1699,15 @@ def build_feed(source: str, payload: Dict[str, Any], *,
     # company filter reads. After display names, so the grouping sees the
     # employer's name rather than the legal entity a board printed.
     from services import company_type
-    company_type.annotate(rows)
+    if preview_inputs and rows:
+        try:
+            company_type.annotate(rows, classifier=preview_inputs.classifier)
+        except Exception as exc:
+            # Classifier construction is normally guarded inside annotate.
+            # A failed cached_property still lets the second tab try again.
+            logger.warning("inventory_feed: preview grouping skipped: %s", type(exc).__name__)
+    else:
+        company_type.annotate(rows)
 
     # "Too thin" is a statement about INVENTORY warmth, so it is judged before
     # the policy: a warm slice the user's policy narrows is served short and
@@ -1774,7 +1822,7 @@ def build_feed(source: str, payload: Dict[str, Any], *,
         -(j.get("match_score") or 0),
         j.get("days_ago") if j.get("days_ago") is not None else 99))
     try:
-        _demote_unreachable_sponsors(rows, user_email)
+        _demote_unreachable_sponsors(rows, user_email, preview_inputs=preview_inputs)
     except Exception as exc:  # pragma: no cover - enrichment is best effort
         logger.warning("inventory_feed: sponsorship skipped: %s", type(exc).__name__)
 
@@ -1969,7 +2017,7 @@ def _sponsorship_from_stored_requirements(rows: List[Dict[str, Any]]) -> None:
 
 
 def _demote_unreachable_sponsors(rows: List[Dict[str, Any]],
-                                 user_email: str) -> None:
+                                 user_email: str, *, preview_inputs: Optional[PreviewInputs] = None) -> None:
     """Flag rows an international candidate almost certainly cannot convert.
 
     `sponsorship` already carries the verdict; nothing read it for ORDER. For
@@ -1984,7 +2032,7 @@ def _demote_unreachable_sponsors(rows: List[Dict[str, Any]],
     postings say nothing and treating silence as refusal would hide the
     market. `match_score` is not modified - this is `rank_score` territory.
     """
-    if not rows or not requires_sponsorship(user_email):
+    if not rows or not (preview_inputs.needs_sponsorship if preview_inputs else requires_sponsorship(user_email)):
         return
     for row in rows:
         if str(row.get("sponsorship") or "") in _UNREACHABLE_SPONSORSHIP:

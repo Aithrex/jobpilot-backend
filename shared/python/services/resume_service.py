@@ -443,7 +443,8 @@ class ResumeService:
         In production (AWS Lambda): uses boto3 to invoke the same Lambda
         function asynchronously via InvocationType='Event'.
 
-        Off Lambda (Oracle box, local dev): runs on a bounded in-process pool.
+        Off Lambda, full inventory scans can use a separate process.
+        Other jobs run on the existing bounded thread pool.
 
         Args:
             job_id: UUID of the job to process.
@@ -452,6 +453,15 @@ class ResumeService:
         """
         func_name = os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
         if not func_name:
+            if job_type in ("workday_jobs", "career_pages") and os.getenv("ISOLATE_INVENTORY_SCANS") == "1":
+                from services import board_process
+                try:
+                    board_process.submit(job_id, job_type, payload)
+                    return
+                except (OSError, RuntimeError) as exc:
+                    # The pool could not accept this job. Preserve the existing
+                    # async path if process creation is unavailable.
+                    logger.warning("Inventory dispatch fallback: %s", type(exc).__name__)
             if job_type == "extract_and_tailor":
                 # Local to this process. Never persist a monotonic timestamp.
                 payload = dict(payload, _queued_at=monotonic())
