@@ -157,3 +157,22 @@ def test_no_progress_after_resume_never_reuses_stale_results(source):
     assert scan(index.begin(coll)) == scan()
     events.stalled = False
     assert scan(index.begin(coll)) == scan()
+
+
+@pytest.mark.parametrize("filters", [{"duty_families": ["software_engineering"]},
+                                     {"role_specialties": ["backend"]}])
+def test_multikey_ties_keep_original_projection(source, filters, monkeypatch):
+    coll, index, events = source
+    coll.update_many({}, {"$set": {"requirements.duty_families": ["software_engineering"],
+                                    "tech.role_specialties": ["backend"], "posted_at": NOW}})
+    ordered = scan(**filters)
+    real_find = coll.find
+    observed = []
+
+    def observe(criteria, proj, **kw):
+        observed.append(proj)
+        return real_find(criteria, proj, **kw)
+
+    monkeypatch.setattr(coll, "find", observe)
+    assert scan(index.begin(coll), **filters) == ordered
+    assert observed and all(p == inv._CARD_PROJECTION for p in observed)

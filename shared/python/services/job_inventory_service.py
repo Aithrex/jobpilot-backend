@@ -2995,7 +2995,10 @@ def find_active_fresh(
     options = {"max_time_ms": 3500} if duty_families else {}
 
     def ordered_slice(criteria, order, size):
-        if inventory_view is not None and proj is _CARD_PROJECTION:
+        # On the multikey specialty and duty indexes a narrower projection
+        # can change the query plan and the ordering of equal-date rows.
+        if (inventory_view is not None and proj is _CARD_PROJECTION
+                and not duty_families and not role_specialties):
             try:
                 rows = inventory_view.read(criteria, proj, order, size, options)
                 if rows is not None:
