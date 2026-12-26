@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional
 
 POSTING_PROFILE_VERSION = "pp-1.0.0"
@@ -210,9 +211,15 @@ def _row_title(row: Dict[str, Any]) -> str:
     return str(row.get("title_raw") or row.get("title") or row.get("job_title") or "")
 
 
+@lru_cache(maxsize=16384)
+def _title_signals(title: str) -> tuple:
+    return tuple(signals_from_text(title))
+
+
 def row_signals(row: Dict[str, Any]) -> List[str]:
     stored = [str(s) for s in (row.get("posting_signals") or []) if s]
-    live = signals_from_text(_row_title(row), _row_text(row))
+    title, text = _row_title(row), _row_text(row)
+    live = signals_from_text(title, text) if text or len(title) > 300 else _title_signals(title)
     return stored + [s for s in live if s not in stored]
 
 

@@ -1037,3 +1037,108 @@ def test_a_stated_country_places_a_bare_city(place, country, expected, code):
     assert got == expected
     if code is not None:
         assert inv.normalize_location(got)["country_code"] == code
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_icims_unreachable_is_distinct_from_confirmed_empty(db, monkeypatch, empty):
+    from services.ats_providers.base import FetchContext
+    member = w._endpoint_member("icims", tenant="careers-example", host="careers-example.icims.com")
+    monkeypatch.setitem(w.SHARD_COUNTS, w.SOURCE_ICIMS, 1)
+    monkeypatch.setattr(w, "registry_members", lambda source: [member])
+    response = (200, "No jobs were found") if empty else (None, None)
+    ctx = FetchContext(get_text=lambda *a, **kw: response, get_json=lambda *a, **kw: (None, None))
+    monkeypatch.setattr(w, "_provider_fetch_context", lambda *a, **kw: ctx)
+    result = w.run_shard(w.SOURCE_ICIMS, "s000", now=NOW)
+    run = db.job_ingestion_runs.find_one({"run_id": result["run_id"]})
+    assert run["status"] == ("succeeded" if empty else "failed")
+    if empty:
+        assert result["censused_members"] == 1
+    else:
+        assert run["counts"]["unavailable-members"] == 1
+        assert inv.get_source_state(w.SOURCE_ICIMS, "s000")["retry_count"] == 1
+
+
+def test_partial_provider_retains_good_rows_and_never_closes_others(monkeypatch):
+    from services.ats_providers import registry
+    from services.ats_providers.base import RawJob
+
+    def partial(*args, **kwargs):
+        yield RawJob(source_job_id="543", title="Engineer", apply_url="https://example.org/jobs/543")
+        raise TimeoutError("page two")
+
+    member = w._endpoint_member("icims", tenant="careers-example", host="careers-example.icims.com")
+    monkeypatch.setattr(registry.get("icims"), "list_jobs", partial)
+    rows = w._list_via_provider(member, cutoff=NOW - timedelta(days=7), deadline=time.monotonic() + 30)
+    assert [row["source_job_id"] for row in rows] == ["icims-careers-example:543"]
+    assert member["_listing_truncated"]
+
+
+def test_deferred_board_participates_in_write_rounds_and_run_records_elapsed(db, monkeypatch):
+    source = w.SOURCE_CAREER
+    large, small = _fake_members(source, 2)
+    monkeypatch.setitem(w.SHARD_COUNTS, source, 1)
+    monkeypatch.setattr(w, "registry_members", lambda _: [large, small])
+    _patch_shard_io(monkeypatch, {
+        large["member_key"]: [_row(large, str(i), days_ago=0) for i in range(6)],
+        small["member_key"]: [_row(small, "only")],
+    })
+    clock = [0.0]
+    monkeypatch.setattr(w.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(inv, "deep_listing_due", lambda *a, **kw: False)
+    upsert = inv.upsert_posting
+
+    def slow_upsert(*args, **kwargs):
+        clock[0] += 46
+        return upsert(*args, **kwargs)
+
+    monkeypatch.setattr(inv, "upsert_posting", slow_upsert)
+    out = w.run_shard(source, "s000", now=NOW, max_details=6, budget_seconds=90)
+    small_doc = db.job_postings.find_one({"source_job_id": "greenhouse-co1:only"})
+    assert small_doc and small_doc["body_state"] == w.BODY_TEASER
+    assert db.job_ingestion_runs.find_one({"run_id": out["run_id"]})["duration_ms"] == 92000
+
+
+def test_failed_detail_cannot_close_a_posting_the_board_still_lists(db, monkeypatch):
+    source = w.SOURCE_CAREER
+    member, = _fake_members(source, 1)
+    monkeypatch.setitem(w.SHARD_COUNTS, source, 1)
+    monkeypatch.setattr(w, "registry_members", lambda _: [member])
+    rows = [_row(member, i) for i in ("visible", "gone")]
+    for row in rows:
+        inv.upsert_posting(row, now=NOW - timedelta(days=1))
+    _patch_shard_io(monkeypatch, {member["member_key"]: [rows[0]]})
+
+    def fail(*args, **kwargs):
+        raise TimeoutError("detail")
+
+    monkeypatch.setattr(w, "fetch_detail", fail)
+    result = w.run_shard(source, "s000", now=NOW)
+    assert result["counts"]["closed"] == 1
+    assert inv.get_posting(source, "greenhouse-co0:visible")["status"] == inv.STATUS_ACTIVE
+
+
+@pytest.mark.parametrize("ats,array", [("greenhouse", "jobs"), ("lever", None), ("ashby", "jobs"),
+                                       ("workable", "jobs"), ("recruitee", "offers"),
+                                       ("neogov", "jobList")])
+def test_only_a_valid_legacy_board_can_close_postings(db, monkeypatch, ats, array):
+    source = w.SOURCE_CAREER
+    member = w._endpoint_member(ats, tenant="example", display_name="Example")
+    monkeypatch.setitem(w.SHARD_COUNTS, source, 1)
+    monkeypatch.setattr(w, "registry_members", lambda _: [member])
+    old = _row(member, "existing")
+    inv.upsert_posting(old, now=NOW - timedelta(days=1))
+    for index, payload in enumerate((None, {"error": "unavailable"}, {array: []} if array else [])):
+        monkeypatch.setattr(w, "http_get_json", lambda *args, **kw: payload)
+        out = w.run_shard(source, "s000", now=NOW + timedelta(hours=index))
+        assert out.get("censused_members") == int(index == 2)
+        assert (inv.get_posting(source, old["source_job_id"])["status"] == inv.STATUS_ACTIVE) == (index < 2)
+
+
+@pytest.mark.parametrize("bad", [None, {}, {"error": "malformed"}])
+def test_a_malformed_row_does_not_discard_fresh_siblings_or_finish_a_census(monkeypatch, bad):
+    member = w._endpoint_member("ashby", tenant="example")
+    ok = {"publishedAt": NOW.isoformat(), "id": "one", "title": "Engineer", "jobUrl": "https://example.com/one"}
+    monkeypatch.setattr(w, "http_get_json", lambda *a, **kw: {"jobs": [bad, ok]})
+    rows = w._list_career(member, cutoff=NOW - timedelta(days=7), policy=w.HostPolicy(),
+                          deadline=time.monotonic() + 30, now=NOW)
+    assert len(rows) == 1 and member["_listing_truncated"]

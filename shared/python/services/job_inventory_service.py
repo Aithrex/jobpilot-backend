@@ -2821,6 +2821,7 @@ def find_active_fresh(
     exclude_families: Optional[Iterable[str]] = None,
     senior_years_limit: Optional[int] = None,
     now: Optional[datetime] = None,
+    inventory_view=None,
 ) -> List[Dict[str, Any]]:
     """THE retrieval path: active + fresh, optionally by role family.
 
@@ -2992,9 +2993,21 @@ def find_active_fresh(
     lim = max(1, int(limit))
     # Bound supplemental reads even during the first scheduled index build.
     options = {"max_time_ms": 3500} if duty_families else {}
-    dated = list(
-        _postings().find(query, proj, **options).sort("posted_at", -1).limit(lim)
-    )
+
+    def ordered_slice(criteria, order, size):
+        # On the multikey specialty and duty indexes a narrower projection
+        # can change the query plan and the ordering of equal-date rows.
+        if (inventory_view is not None and proj is _CARD_PROJECTION
+                and not duty_families and not role_specialties):
+            try:
+                rows = inventory_view.read(criteria, proj, order, size, options)
+                if rows is not None:
+                    return rows
+            except Exception as exc:
+                logger.warning("inventory index read fallback reason=%s", type(exc).__name__)
+        return list(_postings().find(criteria, proj, **options).sort(order, -1).limit(size))
+
+    dated = ordered_slice(query, "posted_at", lim)
     if not include_undated:
         return dated
 
@@ -3006,11 +3019,7 @@ def find_active_fresh(
     undated_query.pop("posted_at", None)
     undated_query["posted_at_confidence"] = CONFIDENCE_UNKNOWN
     undated_query["first_seen_at"] = {"$gte": cutoff}
-    undated = list(
-        _postings().find(undated_query, proj, **options)
-        .sort("first_seen_at", -1)
-        .limit(max(1, lim // 5))
-    )
+    undated = ordered_slice(undated_query, "first_seen_at", max(1, lim // 5))
     return dated + undated
 
 

@@ -47,7 +47,7 @@ from services.career_pages_service import (
 )
 from services.domain_classifier import user_role_noun_re
 from services.mnc_catalog import MNC_CATALOG, MNC_ENGINES, MNC_SECTORS, board_slug
-from services.workday_cxs_fetcher import _fetch_tenant
+from services.workday_cxs_fetcher import WorkdayUnavailable, _fetch_tenant
 from services.workday_jobs_service import (
     GLOBAL_KEEP,
     WINDOW_DAYS,
@@ -213,15 +213,23 @@ def _normalize_workday(row: Dict[str, Any], raw: Dict[str, Any]) -> Dict[str, An
     }
 
 
-def _fetch_workday(row: Dict[str, Any], terms: List[str]) -> List[Dict[str, Any]]:
+def _fetch_workday(row: Dict[str, Any], terms: List[str], *,
+                   failed: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
+    options = {"verified_site": True} if row.get("verified_site") else {}
     for term in (terms[:WORKDAY_TERM_CAP] or [""]):
-        out.extend(
-            _fetch_tenant(
+        try:
+            out.extend(_fetch_tenant(
                 row["tenant"], row["wd_host"], row["site"], row["display_name"],
-                term, "", limit=WORKDAY_PER_TERM_LIMIT,
-            )
-        )
+                term, "", limit=WORKDAY_PER_TERM_LIMIT, **options,
+            ))
+        except WorkdayUnavailable as exc:
+            if failed is None:
+                raise
+            out.extend(exc.partial)
+            failed.append("WorkdayUnavailable")
+            if exc.refused:
+                break
     normalized = [_normalize_workday(row, j) for j in out]
     return list({j["job_id"]: j for j in normalized}.values())
 
@@ -499,7 +507,8 @@ def run_mnc_search(
             logger.info("mnc-jobs: guest-safe run; skipping %d paid "
                         "(cost_class=%s) companies", len(paid), COST_CLASS_PAID)
         rows = [r for r in rows if not is_paid_source(r)]
-    if not _jsearch_configured():
+    configured = _jsearch_configured()
+    if not configured:
         skipped = sorted(r["slug"] for r in rows if r["engine"] == "aggregator")
         if skipped:
             diagnostics["aggregator_skipped"] = skipped
@@ -539,6 +548,11 @@ def run_mnc_search(
     errors: List[str] = []
     coll = _get_cache_collection()
     key = _cache_key(rows, titles, skills, us_only)
+    paid_fallback = bool(user_email and configured and not exclude_paid
+                         and any(r.get("aggregator_fallback") for r in rows))
+    if paid_fallback:
+        # Do not mix a fallback response with the free-only cache.
+        key = hashlib.sha256((key + ":fallback").encode()).hexdigest()
     metadata: Dict[str, Any] = {}
     raw_jobs: Optional[List[Dict[str, Any]]] = None
     if not force_refresh:
@@ -611,6 +625,7 @@ def run_mnc_search(
             # another path. Spending a metered call is not recoverable.
             if exclude_paid and is_paid_source(r):
                 return [], None
+            term_errors = []
             try:
                 engine = r["engine"]
                 if engine == "career_pages":
@@ -618,7 +633,18 @@ def run_mnc_search(
                 elif engine == "enterprise":
                     jobs_c = _fetch_enterprise(r, title_terms)
                 elif engine == "workday":
-                    jobs_c = _fetch_workday(r, title_terms)
+                    if r.get("verified_site"):
+                        jobs_c = _fetch_workday(r, title_terms, failed=term_errors)
+                        # Retain Walmart's prior authenticated path if its
+                        # direct board fails. Never bill a free cache retry.
+                        if (term_errors and r.get("aggregator_fallback") and paid_fallback
+                                and raw_jobs is None and not jobs_c):
+                            logger.warning("mnc-jobs: direct board unavailable slug=%s, trying aggregator",
+                                           r["slug"])
+                            jobs_c = _fetch_aggregator(r, title_terms)
+                            term_errors.clear()
+                    else:
+                        jobs_c = _fetch_workday(r, title_terms)
                 elif engine == "orc":
                     jobs_c = _fetch_orc(r, title_terms)
                 elif engine == "uber":
@@ -640,7 +666,7 @@ def run_mnc_search(
             for j in jobs_c:
                 j.pop("_tier", None)
                 j["sector"] = r["sector"]
-            return jobs_c, None
+            return jobs_c, term_errors[0] if term_errors else None
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             futures = {pool.submit(_one_company, r): r for r in todo}

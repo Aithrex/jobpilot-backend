@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Dict, List
 
+from services.hiring_boards import VERIFIED_HIRING_BOARDS
+
 CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     # Official Fervo job-page embed -> Greenhouse fervoenergy; 68 roles, 2026-11-05.
     {"display_name": "Fervo Energy", "ats": "greenhouse", "slug": "fervoenergy", "industry": "energy"},
@@ -1528,6 +1530,12 @@ CAREER_PAGES_CATALOG: List[Dict[str, str]] = [
     {"display_name": "Yobi", "ats": "ashby", "slug": "yobi", "industry": "tech"},
     {"display_name": "Zafin", "ats": "greenhouse", "slug": "zafinlabsamericasinc", "industry": "fintech"},
 ]
+
+# Employer-linked boards have a separate evidence record for owner onboarding.
+CAREER_PAGES_CATALOG.extend(
+    {"display_name": b.name, "ats": b.vendor, "slug": b.tenant, "industry": b.industry}
+    for b in VERIFIED_HIRING_BOARDS
+)
 
 INDUSTRIES: List[str] = sorted({r["industry"] for r in CAREER_PAGES_CATALOG})
 ATS_KINDS: List[str] = sorted({r["ats"] for r in CAREER_PAGES_CATALOG})

@@ -125,3 +125,23 @@ def test_recognition_preserves_alternate_names_and_placement_gate():
                    for row in rows]
         assert reasons == [["client_placement"], ["client_placement"] if strict else [],
                            ["consultancy", "client_placement"]]
+
+
+def test_repeated_titles_reuse_static_rules_but_not_job_evidence(monkeypatch):
+    from services import posting_profile as pp
+    calls = []
+    original = pp.signals_from_text
+
+    def run(title, text=""):
+        calls.append((title, text))
+        return original(title, text)
+
+    monkeypatch.setattr(pp, "signals_from_text", run)
+    title = "Example Systems Engineer 9178"
+    row = {"title_raw": title}
+    first = pp.row_signals(row)
+    first.append("tamper")
+    assert pp.row_signals(dict(row, posting_signals=["task_work"])) == ["task_work"]
+    assert len(calls) == 1
+    assert "c2c" in pp.row_signals(dict(row, description="C2C contract"))
+    assert calls[-1][1] == "C2C contract"
