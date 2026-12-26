@@ -176,3 +176,45 @@ def test_multikey_ties_keep_original_projection(source, filters, monkeypatch):
     monkeypatch.setattr(coll, "find", observe)
     assert scan(index.begin(coll), **filters) == ordered
     assert observed and all(p == inv._CARD_PROJECTION for p in observed)
+
+
+def test_new_source_loads_each_slice_once_even_with_warm_other_source(source, monkeypatch):
+    coll, index, events = source
+    coll.insert_one(dict(coll.find_one({"_id": 1}), _id=100, source="workday", job_id="wd"))
+    view = index.begin(coll)
+    assert [r["job_id"] for r in inv.find_active_fresh(
+        now=NOW, inventory_view=view, source="workday")] == ["wd"]
+    expected = scan()
+    original = coll.find
+    projections = []
+
+    def track(criteria, projection, **kwargs):
+        projections.append(projection)
+        return original(criteria, projection, **kwargs)
+
+    monkeypatch.setattr(coll, "find", track)
+    assert scan(view) == expected
+    assert len(projections) == 2
+    assert all(p.get("requirements") for p in projections)
+    assert scan(index.begin(coll)) == expected
+    assert len(projections) == 2
+
+
+def test_network_timeout_falls_back_to_original_projection(source, monkeypatch):
+    from pymongo.errors import NetworkTimeout
+    coll, index, events = source
+    assert scan(index.begin(coll)) == scan()
+    coll.delete_one({"_id": 3})
+    expected = scan()
+    events.pending.append(NetworkTimeout("late watermark"))
+    original = coll.find
+    projections = []
+
+    def track(criteria, projection, **kwargs):
+        projections.append(projection)
+        return original(criteria, projection, **kwargs)
+
+    monkeypatch.setattr(coll, "find", track)
+    assert scan(index.begin(coll)) == expected
+    assert projections == [inv._CARD_PROJECTION, inv._CARD_PROJECTION]
+    assert not index.cards and not index.windows

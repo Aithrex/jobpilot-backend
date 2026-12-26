@@ -113,7 +113,9 @@ class InventoryView:
                     # was evicted. A deletion may expose the next row at the cap.
                     if not set(delta).intersection(ids) and all(k in index.cards for k in ids):
                         packed = [index.cards[k] for k in ids]
-            cold = not index.cards
+            # A busy index may contain only other employers or sources.
+            # Use the original single read until this slice has reusable cards.
+            cold = window is None or not any(k in index.cards for k in window[2])
         if packed is not None:
             # Mongo evaluates the original predicate against changed IDs.
             # Even a previously empty title slice sees newly matching jobs.
