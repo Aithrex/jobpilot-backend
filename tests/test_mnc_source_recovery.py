@@ -202,3 +202,44 @@ def test_verified_outage_keeps_prior_authorized_fallback_only(monkeypatch, mock_
     assert paid == ([] if guest else ["walmart"])
     assert [j["job_id"] for j in result["jobs"]] == ([] if guest else ["saved"])
     assert result["diagnostics"]["task_errors"] == (1 if guest else 0)
+
+
+def test_second_query_failure_keeps_first_matches_and_retry_rechecks_only_failed_employer(
+        monkeypatch, mock_db):
+    from services import job_service
+
+    terms = ["DevOps Engineer", "Cloud Engineer"]
+    payload = {"companies": ["meta", "airbnb"], "user_email": "test@example.test",
+               "board": "for_you", "titles": terms + [f"Platform Engineer {i}" for i in range(38)]}
+    calls = []
+
+    def search(**kwargs):
+        calls.append(kwargs["query"])
+        if len(calls) == 2:
+            raise job_service.JSearchUnavailable(429)
+        return [{"job_id": str(len(calls)), "company": "Meta", "title": "DevOps Engineer",
+                 "location": "Austin, TX", "date_posted": datetime.now(timezone.utc).isoformat(),
+                 "apply_link": f"https://example.test/jobs/{len(calls)}"}]
+
+    monkeypatch.setattr(mnc, "_derive_query_terms", lambda *a, **kw: terms)
+    monkeypatch.setattr(mnc, "_jsearch_configured", lambda: True)
+    monkeypatch.setattr(mnc, "_load_resume_profile", lambda _: ([], 0))
+    monkeypatch.setattr(mnc, "_enrich_details", lambda _: 0)
+    monkeypatch.setattr(job_service, "get_job_service", lambda: SimpleNamespace(_search_jsearch_raw=search))
+    boards = []
+    monkeypatch.setattr(mnc, "_fetch_board", lambda r: boards.append(r["slug"]) or [])
+    first = mnc.run_mnc_search(payload)
+    assert first["diagnostics"]["failed_sources"] == {"meta": "JSearchHTTP429"}
+    assert [j["job_id"] for j in first["jobs"]] == ["aggregator:meta:1"]
+    stamp = mock_db[mnc.CACHE_COLLECTION].find_one()["cached_at"]
+    assert mnc.run_mnc_search(payload)["cache_hit"]
+    assert len(calls) == 2
+
+    retry = dict(payload, retry_failed=True, force_refresh=True)
+    recovered = mnc.run_mnc_search(retry)
+    assert boards == ["airbnb"]
+    assert recovered["diagnostics"]["task_errors"] == 0
+    assert {j["job_id"] for j in recovered["jobs"]} == {"aggregator:meta:3", "aggregator:meta:4"}
+    assert mock_db[mnc.CACHE_COLLECTION].find_one()["cached_at"] == stamp
+    assert mnc.run_mnc_search(retry)["cache_hit"]
+    assert len(calls) == 4

@@ -1174,6 +1174,7 @@ def mnc_search():
         "remote_only": bool(data.get("remote_only", False)),
         "us_only": bool(data.get("us_only", True)),
         "force_refresh": bool(data.get("force_refresh", False)),
+        "retry_failed": data.get("retry_failed") is True,
         **_salary_filter(data),
         "user_email": get_jwt_identity(),
         "tz_offset_minutes": data.get("tz_offset_minutes"),

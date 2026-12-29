@@ -697,5 +697,20 @@ def test_mnc_search_route_requires_jwt(jobs_app):
     assert resp.status_code == 401  # @jwt_required missing-token contract
 
 
+def test_retry_is_explicit_and_does_not_change_the_saved_board(jobs_app, monkeypatch):
+    from services import board_scan, board_snapshot
+    calls = []
+    monkeypatch.setattr(board_scan, "submit", lambda kind, payload: calls.append(payload) or "id")
+    headers = {"Authorization": f"Bearer {_token(jobs_app)}"}
+    for retry in (False, True):
+        resp = jobs_app.test_client().post(
+            "/api/jobs/mnc/search", headers=headers, environ_overrides={"REMOTE_ADDR": "192.0.2.116"},
+            json={"board": "for_you", "force_refresh": True, "retry_failed": retry,
+                  "titles": ["DevOps Engineer"]})
+        assert resp.status_code == 202
+    assert [p["retry_failed"] for p in calls] == [False, True]
+    assert board_snapshot.params_of(calls[0]) == board_snapshot.params_of(calls[1])
+
+
 if __name__ == "__main__":  # allow `python tests/test_mnc_jobs.py`
     sys.exit(pytest.main([__file__, "-q"]))
