@@ -385,18 +385,34 @@ def _normalize_aggregator(row: Dict[str, Any], raw: Dict[str, Any]) -> Dict[str,
     }
 
 
+class _PartialAggregatorSearch(Exception):
+    """A later query failed after the employer had already returned matches."""
+
+    def __init__(self, jobs, diagnostic):
+        super().__init__(diagnostic)
+        self.jobs = jobs
+        self.diagnostic = diagnostic
+
+
 def _fetch_aggregator(row: Dict[str, Any], terms: List[str]) -> List[Dict[str, Any]]:
     from services.job_service import get_job_service
     svc = get_job_service()
     out: List[Dict[str, Any]] = []
     for term in terms[:AGGREGATOR_TERM_CAP]:
-        raw = svc._search_jsearch_raw(
-            query=f"{term} {row['display_name']}",
-            location="United States",
-            date_posted="month",   # aligned with the 30d WINDOW_DAYS window
-            remote_only=False,
-            employment_type="",
-        )
+        try:
+            raw = svc._search_jsearch_raw(
+                query=f"{term} {row['display_name']}",
+                location="United States",
+                date_posted="month",   # aligned with the 30d WINDOW_DAYS window
+                remote_only=False,
+                employment_type="",
+            )
+        except Exception as exc:
+            if not out:
+                raise
+            from services.job_service import JSearchUnavailable
+            code = exc.diagnostic if isinstance(exc, JSearchUnavailable) else type(exc).__name__
+            raise _PartialAggregatorSearch(out, code) from exc
         for j in raw:
             if not _employer_allowed(row, j.get("company") or ""):
                 continue
@@ -555,14 +571,20 @@ def run_mnc_search(
         key = hashlib.sha256((key + ":fallback").encode()).hexdigest()
     metadata: Dict[str, Any] = {}
     raw_jobs: Optional[List[Dict[str, Any]]] = None
-    if not force_refresh:
+    # Only an explicit, authenticated retry can repeat metered failures.
+    # Keep the original cache timestamp and the provider's shared backoff.
+    retry_failed = bool(force_refresh and user_email and payload.get("retry_failed")
+                        and payload.get("board") == "for_you" and not exclude_paid)
+    if not force_refresh or retry_failed:
         raw_jobs = _read_cache(coll, key, metadata=metadata)
     failures = dict(metadata.get("failed_sources") or {})
     todo = rows if raw_jobs is None else []
     if raw_jobs is not None and failures:
         attempted = metadata.get("attempted_at") or metadata["cached_at"]
         age = (datetime.now(timezone.utc) - attempted.replace(tzinfo=timezone.utc)).total_seconds()
-        if age >= FREE_RETRY_SECONDS:
+        if retry_failed:
+            todo = [r for r in rows if r["slug"] in failures]
+        elif age >= FREE_RETRY_SECONDS:
             todo = [r for r in rows if r["slug"] in failures and not is_paid_source(r)]
     cache_hit = raw_jobs is not None and not todo
 
@@ -651,6 +673,9 @@ def run_mnc_search(
                     jobs_c = _fetch_uber(r, title_terms)
                 else:
                     jobs_c = _fetch_aggregator(r, title_terms)
+            except _PartialAggregatorSearch as exc:
+                jobs_c = exc.jobs
+                term_errors.append(exc.diagnostic)
             except Exception as e:
                 from services.job_service import JSearchUnavailable
                 if isinstance(e, JSearchUnavailable):
@@ -684,8 +709,14 @@ def run_mnc_search(
                         failures[r["slug"]] = err
                     else:
                         failures.pop(r["slug"], None)
+                        # A successful retry replaces this employer's earlier
+                        # partial rows, including when it now has no vacancies.
+                        if raw_jobs:
+                            tenant = board_slug(r)
+                            collected = [j for j in collected if j.get("tenant") != tenant]
+                            hits.discard(tenant)
                     if items:
-                        hits.add(r["slug"])
+                        hits.add(board_slug(r))
                         collected.extend(items)
                     if partial_cb and done % STREAM_EVERY_TASKS == 0:
                         _snapshot()
